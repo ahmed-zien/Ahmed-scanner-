@@ -353,6 +353,18 @@
       border-radius: 6px;
     }
 
+    .page-warn-badge {
+      position: absolute;
+      top: 7px;
+      left: 7px;
+      background: rgba(217, 119, 6, 0.94);
+      color: #fff;
+      font-size: 0.65rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+
     .page-sig-badge {
       position: absolute;
       bottom: 6px;
@@ -1359,6 +1371,17 @@
             </label>
             <input type="range" id="sharpnessVal" min="0" max="100" value="25" />
           </div>
+
+          <div class="toggle-row" style="margin-top:4px;">
+            <div>
+              <strong style="font-size:0.83rem; display:block;">تصحيح لون الإضاءة (تلقائي)</strong>
+              <span class="muted" style="font-size:0.72rem;">يعادل الإضاءة الصفراء أو المزرقة للورق الأبيض</span>
+            </div>
+            <label class="switch" aria-label="تصحيح لون الإضاءة">
+              <input type="checkbox" id="wbToggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
         </div>
       </div>
       <div class="modal-footer">
@@ -1422,7 +1445,20 @@
       const IDB_NAME = 'AhmedScannerDB_v1';
       const IDB_STORE = 'drafts';
 
+      const DEFAULT_NAMES = {
+        docs: 'مستند_ممسوح',
+        id: 'بطاقة_وش_وضهر',
+        text: 'مستند_نصي'
+      };
+
       const state = {
+        activeTab: 'docs',
+        tabFileNames: {
+          docs: 'مستند_ممسوح',
+          id: 'بطاقة_وش_وضهر',
+          text: 'مستند_نصي'
+        },
+        preparedPdfCache: null,
         pages: [],
         globalFilter: 'keepColor',
         quality: 'high',
@@ -1447,6 +1483,7 @@
           brightness: 0,
           contrast: 0,
           sharpness: 25,
+          wb: true,
           draggingIdx: -1,
           activeTab: 'crop',
           displayScale: 1,
@@ -1489,7 +1526,24 @@
         return 'p_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
       }
 
-      // IndexedDB Auto-Save
+      function clearPreparedPdf() {
+        state.preparedPdfCache = null;
+      }
+
+      function updateExportButtonsForTab() {
+        let ready = false;
+        if (state.activeTab === 'docs') {
+          ready = state.pages.length > 0;
+        } else if (state.activeTab === 'id') {
+          ready = !!(state.idFront && state.idBack);
+        } else if (state.activeTab === 'text') {
+          ready = !!($('txtDocTitle').value.trim() || $('txtDocBody').value.trim());
+        }
+        $('btnExportPdf').disabled = !ready;
+        $('btnSharePdf').disabled = !ready;
+      }
+
+      // IndexedDB Auto-Save (separate key per tab!)
       function openDraftDB() {
         return new Promise((resolve, reject) => {
           if (!('indexedDB' in window)) return reject(new Error('no idb'));
@@ -1511,43 +1565,77 @@
         saveDraftTimer = setTimeout(saveDraftNow, 500);
       }
 
+      function draftKeyFor(tab) {
+        return 'draft_' + tab;
+      }
+
       async function saveDraftNow() {
+        clearPreparedPdf();
         try {
           const db = await openDraftDB();
-          const serializedPages = state.pages.map((p) => ({
-            id: p.id,
-            sourceDataUrl: p.sourceCanvas.toDataURL('image/jpeg', 0.82),
-            corners: p.corners,
-            filter: p.filter,
-            shadow: p.shadow,
-            dewarp: p.dewarp || 0,
-            brightness: p.brightness || 0,
-            contrast: p.contrast || 0,
-            sharpness: p.sharpness ?? 25
-          }));
-          const payload = {
-            pages: serializedPages,
-            pdfFileName: $('pdfFileName').value,
-            globalFilter: state.globalFilter,
-            quality: state.quality,
-            pageSize: state.pageSize,
-            watermark: state.watermark,
-            watermarkText: state.watermarkText,
-            watermarkOpacity: state.watermarkOpacity,
-            txtDocTitle: $('txtDocTitle').value,
-            txtDocSubtitle: $('txtDocSubtitle').value,
-            txtDocBody: $('txtDocBody').value,
-            txtTheme: $('txtThemeSelect').value,
-            txtFontSize: $('txtFontSizeSelect').value,
-            txtIncludeDate: $('txtIncludeDate').checked,
-            pageNumbers: state.pageNumbers,
-            exportSig: state.exportSig,
-            sigPosition: state.sigPosition,
-            updatedAt: Date.now()
-          };
           const tx = db.transaction(IDB_STORE, 'readwrite');
-          tx.objectStore(IDB_STORE).put(payload, 'current');
-          $('autosaveStatus').textContent = state.pages.length ? '✓ محفوظ تلقائيًا' : '✓ الحفظ التلقائي مفعّل';
+          const store = tx.objectStore(IDB_STORE);
+          const tab = state.activeTab;
+
+          if (tab === 'docs') {
+            const serializedPages = state.pages.map((p) => ({
+              id: p.id,
+              sourceDataUrl: p.sourceCanvas.toDataURL('image/jpeg', 0.82),
+              corners: p.corners,
+              filter: p.filter,
+              shadow: p.shadow,
+              dewarp: p.dewarp || 0,
+              brightness: p.brightness || 0,
+              contrast: p.contrast || 0,
+              sharpness: p.sharpness ?? 25,
+              wb: p.wb !== false,
+              uncertainCrop: !!p.uncertainCrop
+            }));
+            store.put({
+              pages: serializedPages,
+              fileName: state.tabFileNames.docs,
+              globalFilter: state.globalFilter,
+              quality: state.quality,
+              pageSize: state.pageSize,
+              watermark: state.watermark,
+              watermarkText: state.watermarkText,
+              watermarkOpacity: state.watermarkOpacity,
+              pageNumbers: state.pageNumbers,
+              exportSig: state.exportSig,
+              sigPosition: state.sigPosition,
+              updatedAt: Date.now()
+            }, draftKeyFor('docs'));
+          } else if (tab === 'id') {
+            const serCard = (obj) => obj ? {
+              sourceDataUrl: obj.sourceCanvas.toDataURL('image/jpeg', 0.85),
+              corners: obj.corners,
+              filter: obj.filter,
+              shadow: obj.shadow,
+              dewarp: obj.dewarp || 0,
+              brightness: obj.brightness || 0,
+              contrast: obj.contrast || 0,
+              sharpness: obj.sharpness ?? 15,
+              wb: !!obj.wb
+            } : null;
+            store.put({
+              idFront: serCard(state.idFront),
+              idBack: serCard(state.idBack),
+              fileName: state.tabFileNames.id,
+              updatedAt: Date.now()
+            }, draftKeyFor('id'));
+          } else if (tab === 'text') {
+            store.put({
+              fileName: state.tabFileNames.text,
+              txtDocTitle: $('txtDocTitle').value,
+              txtDocSubtitle: $('txtDocSubtitle').value,
+              txtDocBody: $('txtDocBody').value,
+              txtTheme: $('txtThemeSelect').value,
+              txtFontSize: $('txtFontSizeSelect').value,
+              txtIncludeDate: $('txtIncludeDate').checked,
+              updatedAt: Date.now()
+            }, draftKeyFor('text'));
+          }
+          $('autosaveStatus').textContent = '✓ محفوظ تلقائيًا (مسودة مستقلة)';
         } catch (err) {
           // ignore storage quota errors gracefully
         }
@@ -1572,73 +1660,79 @@
         try {
           const db = await openDraftDB();
           const tx = db.transaction(IDB_STORE, 'readonly');
-          const req = tx.objectStore(IDB_STORE).get('current');
-          req.onsuccess = async () => {
-            const data = req.result;
-            if (!data) return;
-            if (data.pdfFileName) $('pdfFileName').value = data.pdfFileName;
-            if (data.globalFilter) {
-              state.globalFilter = data.globalFilter;
+          const store = tx.objectStore(IDB_STORE);
+
+          const getOne = (key) => new Promise((res) => {
+            const r = store.get(key);
+            r.onsuccess = () => res(r.result || null);
+            r.onerror = () => res(null);
+          });
+
+          const [dDocs, dId, dText] = await Promise.all([
+            getOne('draft_docs'),
+            getOne('draft_id'),
+            getOne('draft_text')
+          ]);
+
+          if (dDocs) {
+            if (dDocs.fileName) state.tabFileNames.docs = dDocs.fileName;
+            if (dDocs.globalFilter) {
+              state.globalFilter = dDocs.globalFilter;
               document.querySelectorAll('#globalFilterRow .filter-chip').forEach((c) => c.classList.toggle('active', c.dataset.filter === state.globalFilter));
             }
-            if (data.quality) {
-              state.quality = data.quality;
+            if (dDocs.quality) {
+              state.quality = dDocs.quality;
               document.querySelectorAll('.quality-opt').forEach((o) => o.classList.toggle('active', o.dataset.quality === state.quality));
             }
-            if (data.pageSize) {
-              state.pageSize = data.pageSize;
-              $('pageSizeSelect').value = data.pageSize;
+            if (dDocs.pageSize) {
+              state.pageSize = dDocs.pageSize;
+              $('pageSizeSelect').value = dDocs.pageSize;
             }
-            if (typeof data.watermark === 'boolean') {
-              state.watermark = data.watermark;
-              $('watermarkToggle').checked = data.watermark;
-              $('watermarkOpacityWrap').classList.toggle('hidden', !data.watermark);
+            if (typeof dDocs.watermark === 'boolean') {
+              state.watermark = dDocs.watermark;
+              $('watermarkToggle').checked = dDocs.watermark;
+              $('watermarkOpacityWrap').classList.toggle('hidden', !dDocs.watermark);
             }
-            if (typeof data.watermarkText === 'string') {
-              state.watermarkText = data.watermarkText;
-              $('watermarkText').value = data.watermarkText;
+            if (typeof dDocs.watermarkText === 'string') {
+              state.watermarkText = dDocs.watermarkText;
+              $('watermarkText').value = dDocs.watermarkText;
             }
-            if (data.txtDocTitle) $('txtDocTitle').value = data.txtDocTitle;
-            if (data.txtDocSubtitle) $('txtDocSubtitle').value = data.txtDocSubtitle;
-            if (data.txtDocBody) $('txtDocBody').value = data.txtDocBody;
-            if (data.txtTheme) $('txtThemeSelect').value = data.txtTheme;
-            if (data.txtFontSize) $('txtFontSizeSelect').value = data.txtFontSize;
-            if (typeof data.txtIncludeDate === 'boolean') $('txtIncludeDate').checked = data.txtIncludeDate;
-            if (typeof data.watermarkOpacity === 'number') {
-              state.watermarkOpacity = data.watermarkOpacity;
-              const pct = Math.round(data.watermarkOpacity * 100);
+            if (typeof dDocs.watermarkOpacity === 'number') {
+              state.watermarkOpacity = dDocs.watermarkOpacity;
+              const pct = Math.round(dDocs.watermarkOpacity * 100);
               $('watermarkOpacity').value = pct;
               $('wmOpacityVal').textContent = pct + '%';
             }
-            if (typeof data.pageNumbers === 'boolean') {
-              state.pageNumbers = data.pageNumbers;
-              $('pageNumToggle').checked = data.pageNumbers;
+            if (typeof dDocs.pageNumbers === 'boolean') {
+              state.pageNumbers = dDocs.pageNumbers;
+              $('pageNumToggle').checked = dDocs.pageNumbers;
             }
-            if (typeof data.exportSig === 'boolean') {
-              state.exportSig = data.exportSig;
-              $('exportSigToggle').checked = data.exportSig;
-              $('sigPositionWrap').classList.toggle('hidden', !data.exportSig);
+            if (typeof dDocs.exportSig === 'boolean') {
+              state.exportSig = dDocs.exportSig;
+              $('exportSigToggle').checked = dDocs.exportSig;
+              $('sigPositionWrap').classList.toggle('hidden', !dDocs.exportSig);
             }
-            if (data.sigPosition) {
-              state.sigPosition = data.sigPosition;
-              $('sigPositionSelect').value = data.sigPosition;
+            if (dDocs.sigPosition) {
+              state.sigPosition = dDocs.sigPosition;
+              $('sigPositionSelect').value = dDocs.sigPosition;
             }
-
-            if (Array.isArray(data.pages) && data.pages.length) {
-              setLoading(true, 'جارٍ استعادة آخر مسودة...');
+            if (Array.isArray(dDocs.pages) && dDocs.pages.length) {
+              setLoading(true, 'جارٍ استعادة مسودة المستندات...');
               const restored = [];
-              for (const sp of data.pages) {
+              for (const sp of dDocs.pages) {
                 const src = await loadCanvasFromDataUrl(sp.sourceDataUrl);
                 const page = {
                   id: sp.id || uid(),
                   sourceCanvas: src,
-                  corners: sp.corners || fullFrameCorners(src.width, src.height),
+                  corners: sp.corners || fullFrameCorners(src.width, src.height, 0),
                   filter: sp.filter || 'keepColor',
                   shadow: typeof sp.shadow === 'number' ? sp.shadow : 85,
                   dewarp: sp.dewarp || 0,
                   brightness: sp.brightness || 0,
                   contrast: sp.contrast || 0,
                   sharpness: sp.sharpness ?? 25,
+                  wb: sp.wb !== false,
+                  uncertainCrop: !!sp.uncertainCrop,
                   processedCanvas: null,
                   thumbUrl: ''
                 };
@@ -1648,19 +1742,58 @@
               state.pages = restored;
               renderPagesList();
               setLoading(false);
-              showToast(`تم استعادة مسودة (${restored.length} صفحة)`, 'success');
             }
-          };
+          }
+
+          if (dId) {
+            if (dId.fileName) state.tabFileNames.id = dId.fileName;
+            const loadCard = async (sc) => {
+              if (!sc || !sc.sourceDataUrl) return null;
+              const src = await loadCanvasFromDataUrl(sc.sourceDataUrl);
+              const obj = {
+                sourceCanvas: src,
+                corners: sc.corners || fullFrameCorners(src.width, src.height, 0),
+                filter: sc.filter || 'keepColor',
+                shadow: typeof sc.shadow === 'number' ? sc.shadow : 20,
+                dewarp: sc.dewarp || 0,
+                brightness: sc.brightness || 0,
+                contrast: sc.contrast || 0,
+                sharpness: sc.sharpness ?? 15,
+                wb: !!sc.wb,
+                processedCanvas: null,
+                thumbUrl: ''
+              };
+              renderPageOutputs(obj, 1200);
+              return obj;
+            };
+            state.idFront = await loadCard(dId.idFront);
+            state.idBack = await loadCard(dId.idBack);
+            updateIdPreviews();
+          }
+
+          if (dText) {
+            if (dText.fileName) state.tabFileNames.text = dText.fileName;
+            if (dText.txtDocTitle) $('txtDocTitle').value = dText.txtDocTitle;
+            if (dText.txtDocSubtitle) $('txtDocSubtitle').value = dText.txtDocSubtitle;
+            if (dText.txtDocBody) $('txtDocBody').value = dText.txtDocBody;
+            if (dText.txtTheme) $('txtThemeSelect').value = dText.txtTheme;
+            if (dText.txtFontSize) $('txtFontSizeSelect').value = dText.txtFontSize;
+            if (typeof dText.txtIncludeDate === 'boolean') $('txtIncludeDate').checked = dText.txtIncludeDate;
+          }
+
+          $('pdfFileName').value = state.tabFileNames[state.activeTab] || DEFAULT_NAMES[state.activeTab];
+          updateExportButtonsForTab();
         } catch (err) {
           // ignore
         }
       }
 
-      async function clearSavedDraft() {
+      async function clearSavedDraft(tab = 'docs') {
+        clearPreparedPdf();
         try {
           const db = await openDraftDB();
           const tx = db.transaction(IDB_STORE, 'readwrite');
-          tx.objectStore(IDB_STORE).delete('current');
+          tx.objectStore(IDB_STORE).delete(draftKeyFor(tab));
         } catch (err) {}
       }
 
@@ -1850,7 +1983,61 @@
         ];
       }
 
-      function detectDocumentCorners(srcCanvas) {
+      function isQuadConfident(quad, sw, sh, scoreArr) {
+        if (!quad || quad.length !== 4) return false;
+        // 1. Area check: between 28% and 96% of frame
+        const area = Math.abs(
+          (quad[0].x * quad[1].y - quad[1].x * quad[0].y) +
+          (quad[1].x * quad[2].y - quad[2].x * quad[1].y) +
+          (quad[2].x * quad[3].y - quad[3].x * quad[2].y) +
+          (quad[3].x * quad[0].y - quad[0].x * quad[3].y)
+        ) * 0.5;
+        if (area < sw * sh * 0.28 || area > sw * sh * 0.96) return false;
+
+        // 2. Opposite edge length ratio check (avoid wild skewed partial crops)
+        const d = (a, b) => Math.hypot(b.x - a.x, b.y - a.y);
+        const wTop = d(quad[0], quad[1]), wBot = d(quad[3], quad[2]);
+        const hLeft = d(quad[0], quad[3]), hRight = d(quad[1], quad[2]);
+        if (Math.min(wTop, wBot) / Math.max(wTop, wBot, 1) < 0.65) return false;
+        if (Math.min(hLeft, hRight) / Math.max(hLeft, hRight, 1) < 0.65) return false;
+
+        // 3. Interior angle check (every corner between 58° and 122°)
+        for (let i = 0; i < 4; i++) {
+          const prev = quad[(i + 3) % 4], cur = quad[i], next = quad[(i + 1) % 4];
+          const v1x = prev.x - cur.x, v1y = prev.y - cur.y;
+          const v2x = next.x - cur.x, v2y = next.y - cur.y;
+          const denom = Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y);
+          if (denom < 1) return false;
+          const cosA = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / denom));
+          const deg = Math.acos(cosA) * 180 / Math.PI;
+          if (deg < 58 || deg > 122) return false;
+        }
+
+        // 4. Inside vs outside contrast check (reject when paper & desk are nearly same tone, like page 5)
+        const pointInQuad = (px, py) => {
+          let inside = false;
+          for (let i = 0, j = 3; i < 4; j = i++) {
+            const xi = quad[i].x, yi = quad[i].y, xj = quad[j].x, yj = quad[j].y;
+            if (((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) || 1e-6) + xi)) {
+              inside = !inside;
+            }
+          }
+          return inside;
+        };
+        let inSum = 0, inCnt = 0, outSum = 0, outCnt = 0;
+        for (let y = 0; y < sh; y += 3) {
+          for (let x = 0; x < sw; x += 3) {
+            const v = scoreArr[y * sw + x];
+            if (pointInQuad(x, y)) { inSum += v; inCnt++; }
+            else { outSum += v; outCnt++; }
+          }
+        }
+        if (outCnt < 20 || inCnt < 20) return true;
+        const diff = (inSum / inCnt) - (outSum / outCnt);
+        return diff >= 22;
+      }
+
+      function detectDocumentCornersMeta(srcCanvas) {
         const w = srcCanvas.width;
         const h = srcCanvas.height;
         const maxS = 200;
@@ -1859,8 +2046,7 @@
         const sh = Math.max(32, Math.round(h * scale));
 
         const tmp = document.createElement('canvas');
-        tmp.width = sw;
-        tmp.height = sh;
+        tmp.width = sw; tmp.height = sh;
         const tctx = tmp.getContext('2d');
         tctx.drawImage(srcCanvas, 0, 0, sw, sh);
         const data = tctx.getImageData(0, 0, sw, sh).data;
@@ -1871,7 +2057,6 @@
           const r = data[p], g = data[p + 1], b = data[p + 2];
           gray[i] = 0.299 * r + 0.587 * g + 0.114 * b;
           const sat = Math.max(r, g, b) - Math.min(r, g, b);
-          // Favor bright, low-saturation paper pixels over glossy colored desks
           score[i] = Math.max(0, Math.min(255, gray[i] - sat * 0.55));
         }
 
@@ -1904,7 +2089,7 @@
           if (comp.length > bestComp.length) bestComp = comp;
         }
 
-        if (bestComp.length > sw * sh * 0.15) {
+        if (bestComp.length > sw * sh * 0.22) {
           const inComp = new Uint8Array(sw * sh);
           for (let i = 0; i < bestComp.length; i++) inComp[bestComp[i]] = 1;
           const boundary = [];
@@ -1921,16 +2106,19 @@
           if (hull.length >= 4) {
             const quadSmall = orderQuadCCW(simplifyHullTo4Corners(hull));
             const borderHits = quadSmall.filter((p) => p.x <= 3 || p.x >= sw - 4 || p.y <= 3 || p.y >= sh - 4).length;
-            if (borderHits < 2) {
-              return quadSmall.map((p) => ({
-                x: Math.max(0, Math.min(w, p.x / scale)),
-                y: Math.max(0, Math.min(h, p.y / scale))
-              }));
+            if (borderHits < 2 && isQuadConfident(quadSmall, sw, sh, score)) {
+              return {
+                confident: true,
+                corners: quadSmall.map((p) => ({
+                  x: Math.max(0, Math.min(w, p.x / scale)),
+                  y: Math.max(0, Math.min(h, p.y / scale))
+                }))
+              };
             }
           }
         }
 
-        // Step 2: Shadow-safe edge-projection fallback (when sunlit background causes Otsu to leak to photo border)
+        // Step 2: Shadow-safe edge-projection fallback (validated strictly!)
         const hProf = new Float32Array(sh);
         const vProf = new Float32Array(sw);
         for (let y = 0; y < sh; y++) {
@@ -1942,25 +2130,117 @@
         }
         const argMaxRange = (arr, a, b) => {
           let best = a, bv = -1;
-          for (let i = a; i < b; i++) {
-            if (arr[i] > bv) { bv = arr[i]; best = i; }
-          }
+          for (let i = a; i < b; i++) if (arr[i] > bv) { bv = arr[i]; best = i; }
           return best;
         };
-        const top = argMaxRange(hProf, 2, Math.floor(sh * 0.32));
-        const bot = argMaxRange(hProf, Math.floor(sh * 0.68), sh - 2);
-        const left = argMaxRange(vProf, 2, Math.floor(sw * 0.32));
-        const right = argMaxRange(vProf, Math.floor(sw * 0.68), sw - 2);
-
-        if (right - left > sw * 0.4 && bot - top > sh * 0.4) {
-          return [
-            { x: left / scale, y: top / scale },
-            { x: right / scale, y: top / scale },
-            { x: right / scale, y: bot / scale },
-            { x: left / scale, y: bot / scale }
-          ];
+        const top = argMaxRange(hProf, 2, Math.floor(sh * 0.30));
+        const bot = argMaxRange(hProf, Math.floor(sh * 0.70), sh - 2);
+        const left = argMaxRange(vProf, 2, Math.floor(sw * 0.30));
+        const right = argMaxRange(vProf, Math.floor(sw * 0.70), sw - 2);
+        const q2 = [
+          { x: left, y: top },
+          { x: right, y: top },
+          { x: right, y: bot },
+          { x: left, y: bot }
+        ];
+        if (isQuadConfident(q2, sw, sh, score)) {
+          return {
+            confident: true,
+            corners: q2.map((p) => ({ x: p.x / scale, y: p.y / scale }))
+          };
         }
-        return fullFrameCorners(w, h, 0.04);
+
+        // Not confident? NEVER slice the paper! Return full frame & flag for manual review
+        return {
+          confident: false,
+          corners: fullFrameCorners(w, h, 0)
+        };
+      }
+
+      // Dedicated automatic ID card corner detector (keeps blue/colored banners fused with white card face!)
+      function detectCardCornersMeta(srcCanvas) {
+        const w = srcCanvas.width, h = srcCanvas.height;
+        const scale = Math.min(1, 200 / Math.max(w, h));
+        const sw = Math.max(32, Math.round(w * scale));
+        const sh = Math.max(32, Math.round(h * scale));
+        const tmp = document.createElement('canvas');
+        tmp.width = sw; tmp.height = sh;
+        tmp.getContext('2d').drawImage(srcCanvas, 0, 0, sw, sh);
+        const data = tmp.getContext('2d').getImageData(0, 0, sw, sh).data;
+
+        // Compute median border desk luminance from outer 6% ring
+        const m = Math.max(3, Math.round(Math.min(sw, sh) * 0.06));
+        const bLums = [];
+        const lumArr = new Float32Array(sw * sh);
+        const satArr = new Float32Array(sw * sh);
+        for (let y = 0; y < sh; y++) {
+          for (let x = 0; x < sw; x++) {
+            const i = y * sw + x, p = i * 4;
+            const r = data[p], g = data[p + 1], b = data[p + 2];
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            lumArr[i] = lum;
+            satArr[i] = Math.max(r, g, b) - Math.min(r, g, b);
+            if (x < m || x >= sw - m || y < m || y >= sh - m) bLums.push(lum);
+          }
+        }
+        bLums.sort((a, b) => a - b);
+        const bgLum = bLums[Math.floor(bLums.length / 2)] || 90;
+
+        // Card mask: clearly brighter than desk OR clearly colorful (blue/red/green banner), excluding drop-shadows!
+        const mask = new Uint8Array(sw * sh);
+        for (let i = 0; i < sw * sh; i++) {
+          if (lumArr[i] > bgLum + 42 || satArr[i] > 24) mask[i] = 1;
+        }
+
+        const visited = new Uint8Array(sw * sh);
+        const stack = new Int32Array(sw * sh);
+        let bestComp = [];
+        for (let i = 0; i < sw * sh; i++) {
+          if (!mask[i] || visited[i]) continue;
+          let sp = 0; stack[sp++] = i; visited[i] = 1;
+          const comp = [];
+          while (sp > 0) {
+            const cur = stack[--sp]; comp.push(cur);
+            const x = cur % sw, y = (cur - x) / sw;
+            if (x > 0 && mask[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = 1; stack[sp++] = cur - 1; }
+            if (x < sw - 1 && mask[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = 1; stack[sp++] = cur + 1; }
+            if (y > 0 && mask[cur - sw] && !visited[cur - sw]) { visited[cur - sw] = 1; stack[sp++] = cur - sw; }
+            if (y < sh - 1 && mask[cur + sw] && !visited[cur + sw]) { visited[cur + sw] = 1; stack[sp++] = cur + sw; }
+          }
+          if (comp.length > bestComp.length) bestComp = comp;
+        }
+
+        if (bestComp.length > sw * sh * 0.12 && bestComp.length < sw * sh * 0.96) {
+          const inComp = new Uint8Array(sw * sh);
+          for (let i = 0; i < bestComp.length; i++) inComp[bestComp[i]] = 1;
+          const boundary = [];
+          for (let i = 0; i < bestComp.length; i++) {
+            const idx = bestComp[i], x = idx % sw, y = (idx - x) / sw;
+            if (x === 0 || x === sw - 1 || y === 0 || y === sh - 1 ||
+                !inComp[idx - 1] || !inComp[idx + 1] || !inComp[idx - sw] || !inComp[idx + sw]) {
+              boundary.push({ x, y });
+            }
+          }
+          const hull = computeConvexHull(boundary);
+          if (hull.length >= 4) {
+            const quadSmall = orderQuadCCW(simplifyHullTo4Corners(hull));
+            const borderHits = quadSmall.filter((p) => p.x <= 2 || p.x >= sw - 3 || p.y <= 2 || p.y >= sh - 3).length;
+            if (borderHits < 2) {
+              return {
+                confident: true,
+                corners: quadSmall.map((p) => ({
+                  x: Math.max(0, Math.min(w, p.x / scale)),
+                  y: Math.max(0, Math.min(h, p.y / scale))
+                }))
+              };
+            }
+          }
+        }
+        return detectDocumentCornersMeta(srcCanvas);
+      }
+
+      function detectDocumentCorners(srcCanvas) {
+        return detectDocumentCornersMeta(srcCanvas).corners;
       }
 
       // Homography
@@ -2132,7 +2412,7 @@
       // Per-channel sharp-edge morphological illumination map (removes cool blue shadow tints & keeps crisp edges!)
       function estimateIlluminationMap(canvas) {
         const w = canvas.width, h = canvas.height;
-        const maxS = 260;
+        const maxS = 320;
         const scale = Math.min(1, maxS / Math.max(w, h));
         const sw = Math.max(32, Math.round(w * scale));
         const sh = Math.max(32, Math.round(h * scale));
@@ -2152,7 +2432,7 @@
         }
 
         const buildCh = (ch) => {
-          const d1 = dilateSeparable(ch, sw, sh, 4);
+          const d1 = dilateSeparable(ch, sw, sh, 5);
           const e1 = erodeSeparable(d1, sw, sh, 1);
           const d2 = dilateSeparable(e1, sw, sh, 1);
           const b1 = new Float32Array(sw * sh);
@@ -2208,7 +2488,7 @@
         }
       }
 
-      function processPageCanvas(warpedCanvas, filter, shadowPct = 85, sharpnessPct = 25, brightnessVal = 0, contrastVal = 0) {
+      function processPageCanvas(warpedCanvas, filter, shadowPct = 85, sharpnessPct = 25, brightnessVal = 0, contrastVal = 0, wbEnabled = true) {
         const w = warpedCanvas.width, h = warpedCanvas.height;
         const out = cloneCanvas(warpedCanvas);
         if (filter === 'original' && shadowPct === 0 && brightnessVal === 0 && contrastVal === 0) return out;
@@ -2282,11 +2562,25 @@
               const cMax = Math.max(r, g, b);
               const cMin = Math.min(r, g, b);
               const sat = (cMax - cMin) / Math.max(cMax, 1);
-              // Paper gets per-channel white-balance (removes cool blue shadow tint); colored ink/stamps preserve exact hues!
-              const cw = Math.max(0, Math.min(1, (sat - 0.16) / 0.18));
-              r *= 1 + ((gR * (1 - cw) + gainScalar * cw) - 1) * strength;
-              g *= 1 + ((gG * (1 - cw) + gainScalar * cw) - 1) * strength;
-              b *= 1 + ((gB * (1 - cw) + gainScalar * cw) - 1) * strength;
+              // Neutral paper gets clean shadow lift (+ optional white balance); saturated areas/cards avoid harsh halos!
+              const cw = Math.max(0, Math.min(1, (sat - 0.11) / 0.14));
+              const effStrength = strength * (1 - cw * 0.72);
+              const tR = wbEnabled ? (gR * (1 - cw) + gainScalar * cw) : gainScalar;
+              const tG = wbEnabled ? (gG * (1 - cw) + gainScalar * cw) : gainScalar;
+              const tB = wbEnabled ? (gB * (1 - cw) + gainScalar * cw) : gainScalar;
+              r *= 1 + (tR - 1) * effStrength;
+              g *= 1 + (tG - 1) * effStrength;
+              b *= 1 + (tB - 1) * effStrength;
+              // Gently lift residual gray/blue shadow penumbra on neutral white paper background
+              if (filter === 'keepColor' && sat < 0.10 && strength >= 0.5) {
+                const lumP = 0.299 * r + 0.587 * g + 0.114 * b;
+                if (lumP > 196 && lumP < 252) {
+                  const lift = (lumP - 196) / 56;
+                  const target = lumP + (252 - lumP) * lift * 0.55 * strength;
+                  const f = target / Math.max(lumP, 1);
+                  r *= f; g *= f; b *= f;
+                }
+              }
             }
 
             if (filter === 'colorScan') {
@@ -2331,7 +2625,7 @@
         const warped = warpPerspective(page.sourceCanvas, page.corners, page.dewarp || 0, maxDim);
         const processed = processPageCanvas(
           warped, page.filter, page.shadow, page.sharpness ?? 25,
-          page.brightness || 0, page.contrast || 0
+          page.brightness || 0, page.contrast || 0, page.wb !== false
         );
         page.processedCanvas = processed;
         page.thumbUrl = processed.toDataURL('image/jpeg', 0.65);
@@ -2346,16 +2640,19 @@
         try {
           for (let i = 0; i < files.length; i++) {
             const src = await loadImageFromFile(files[i], 1900);
+            const meta = detectDocumentCornersMeta(src);
             const page = {
               id: uid(),
               sourceCanvas: src,
-              corners: detectDocumentCorners(src),
+              corners: meta.corners,
+              uncertainCrop: !meta.confident,
               filter: state.globalFilter,
               shadow: 85,
               dewarp: 0,
               brightness: 0,
               contrast: 0,
               sharpness: 25,
+              wb: true,
               processedCanvas: null,
               thumbUrl: ''
             };
@@ -2364,7 +2661,15 @@
           }
           renderPagesList();
           scheduleDraftSave();
-          showToast(`تمت إضافة ${files.length} صفحة بنجاح`, 'success');
+          const uncertainCount = state.pages.slice(-files.length).filter((p) => p.uncertainCrop).length;
+          if (files.length === 1 && uncertainCount === 1) {
+            showToast('اضبط الأركان بإيدك الأول قبل الحفظ');
+            openEditorForPage(state.pages[state.pages.length - 1].id);
+          } else if (uncertainCount > 0) {
+            showToast(`تمت إضافة ${files.length} صفحة — راجع ${uncertainCount} صفحة عليها علامة «راجع القص»`, 'success');
+          } else {
+            showToast(`تمت إضافة ${files.length} صفحة بنجاح`, 'success');
+          }
         } catch (err) {
           showToast('حدث خطأ أثناء فتح الصورة', 'error');
         } finally {
@@ -2378,8 +2683,7 @@
         $('pagesCount').textContent = count;
         $('emptyDocs').classList.toggle('hidden', count > 0);
         $('btnClearAll').classList.toggle('hidden', count === 0);
-        $('btnExportPdf').disabled = count === 0;
-        $('btnSharePdf').disabled = count === 0;
+        updateExportButtonsForTab();
 
         list.innerHTML = '';
         state.pages.forEach((page, idx) => {
@@ -2405,6 +2709,13 @@
           ftag.className = 'page-filter-tag';
           ftag.textContent = FILTER_LABELS[page.filter] || page.filter;
           thumbWrap.appendChild(ftag);
+
+          if (page.uncertainCrop) {
+            const wbadge = document.createElement('span');
+            wbadge.className = 'page-warn-badge';
+            wbadge.textContent = 'راجع القص';
+            thumbWrap.appendChild(wbadge);
+          }
 
           if (state.exportSig && state.signatureDataUrl && idx === count - 1) {
             const sbadge = document.createElement('span');
@@ -2507,6 +2818,7 @@
         state.editor.brightness = targetObj.brightness || 0;
         state.editor.contrast = targetObj.contrast || 0;
         state.editor.sharpness = targetObj.sharpness ?? 25;
+        state.editor.wb = targetObj.wb !== false;
         state.editor.activeTab = 'crop';
         state.editor.comparing = false;
 
@@ -2521,6 +2833,7 @@
         $('contrastText').textContent = state.editor.contrast;
         $('sharpnessVal').value = state.editor.sharpness;
         $('sharpText').textContent = state.editor.sharpness + '%';
+        $('wbToggle').checked = state.editor.wb;
         $('compareBadge').classList.add('hidden');
         syncEditorFilterChips();
         switchEditorTab('crop');
@@ -2702,7 +3015,7 @@
           const warped = warpPerspective(state.editor.sourceCanvas, state.editor.corners, state.editor.dewarp, 820);
           const processed = processPageCanvas(
             warped, state.editor.filter, state.editor.shadow,
-            state.editor.sharpness, state.editor.brightness, state.editor.contrast
+            state.editor.sharpness, state.editor.brightness, state.editor.contrast, state.editor.wb
           );
           state.editor.lastWarped = warped;
           state.editor.lastProcessed = processed;
@@ -2735,6 +3048,8 @@
               page.brightness = state.editor.brightness;
               page.contrast = state.editor.contrast;
               page.sharpness = state.editor.sharpness;
+              page.wb = state.editor.wb;
+              page.uncertainCrop = false;
               renderPageOutputs(page, 1600);
               renderPagesList();
               scheduleDraftSave();
@@ -2749,10 +3064,12 @@
               dewarp: state.editor.dewarp,
               brightness: state.editor.brightness,
               contrast: state.editor.contrast,
-              sharpness: state.editor.sharpness
+              sharpness: state.editor.sharpness,
+              wb: state.editor.wb
             };
-            renderPageOutputs(state[key], 1200);
+            renderPageOutputs(state[key], 1400);
             updateIdPreviews();
+            scheduleDraftSave();
           }
           closeEditor();
           showToast('تم حفظ التعديلات', 'success');
@@ -2768,17 +3085,20 @@
         await nextFrame();
         try {
           const src = await loadImageFromFile(file, 1600);
+          const meta = detectCardCornersMeta(src);
           const obj = {
             sourceCanvas: src,
-            corners: detectDocumentCorners(src),
-            filter: state.globalFilter,
-            shadow: 85, dewarp: 0, brightness: 0, contrast: 0, sharpness: 25,
+            corners: meta.corners,
+            uncertainCrop: !meta.confident,
+            filter: 'keepColor',
+            shadow: 20, dewarp: 0, brightness: 0, contrast: 0, sharpness: 15, wb: false,
             processedCanvas: null, thumbUrl: ''
           };
-          renderPageOutputs(obj, 1200);
+          renderPageOutputs(obj, 1400);
           state[side] = obj;
           updateIdPreviews();
-          showToast(side === 'idFront' ? 'تم تحميل وش البطاقة' : 'تم تحميل ضهر البطاقة', 'success');
+          scheduleDraftSave();
+          showToast(side === 'idFront' ? 'تم قص وتجهيز وش البطاقة تلقائيًا' : 'تم قص وتجهيز ضهر البطاقة تلقائيًا', 'success');
         } catch (err) {
           showToast('تعذر قراءة الصورة', 'error');
         } finally {
@@ -2798,6 +3118,39 @@
           $('btnEditIdBack').classList.remove('hidden');
         }
         $('btnBuildIdPage').disabled = !(state.idFront && state.idBack);
+        updateExportButtonsForTab();
+      }
+
+      function buildIdCardCanvas() {
+        const cw = 1240, ch = 1754;
+        const a4 = document.createElement('canvas');
+        a4.width = cw; a4.height = ch;
+        const ctx = a4.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cw, ch);
+
+        const cardMaxW = Math.round(cw * 0.68);
+        const cardMaxH = Math.round(ch * 0.34);
+        function drawCard(imgCanvas, cy, label) {
+          const scale = Math.min(cardMaxW / imgCanvas.width, cardMaxH / imgCanvas.height);
+          const dw = Math.round(imgCanvas.width * scale);
+          const dh = Math.round(imgCanvas.height * scale);
+          const dx = Math.round((cw - dw) / 2);
+          const dy = Math.round(cy - dh / 2);
+          ctx.fillStyle = '#f8f9f8';
+          ctx.fillRect(dx - 3, dy - 3, dw + 6, dh + 6);
+          ctx.drawImage(imgCanvas, dx, dy, dw, dh);
+          ctx.strokeStyle = '#c5d0ca';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(dx, dy, dw, dh);
+          ctx.fillStyle = '#5f7068';
+          ctx.font = 'bold 26px Tahoma, Arial, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(label, cw / 2, dy - 26);
+        }
+        drawCard(state.idFront.processedCanvas, Math.round(ch * 0.31), 'الوجه الأمامي');
+        drawCard(state.idBack.processedCanvas, Math.round(ch * 0.69), 'الوجه الخلفي');
+        return a4;
       }
 
       async function buildIdCardPage() {
@@ -3001,9 +3354,25 @@
         const isHigh = state.quality === 'high';
         const maxLong = isHigh ? 1900 : 1180;
         const jpegQ = isHigh ? 0.88 : 0.62;
-        const rawName = ($('pdfFileName').value || 'مستند_ممسوح').trim();
-        const safeName = rawName.replace(/[\\/:*?"<>|]+/g, '_') || 'مستند_ممسوح';
+        clearPreparedPdf();
+        const fallbackName = DEFAULT_NAMES[state.activeTab] || 'مستند_ممسوح';
+        const rawName = ($('pdfFileName').value || fallbackName).trim();
+        const safeName = rawName.replace(/[\\/:*?"<>|]+/g, '_') || fallbackName;
         const finalFileName = safeName.toLowerCase().endsWith('.pdf') ? safeName : `${safeName}.pdf`;
+
+        // Build isolated canvas list STRICTLY for the currently active tab!
+        let exportCanvases = [];
+        if (state.activeTab === 'docs') {
+          exportCanvases = state.pages.map((p) => p.processedCanvas || p.sourceCanvas);
+        } else if (state.activeTab === 'id') {
+          if (!state.idFront || !state.idBack) throw new Error('EMPTY_TAB');
+          exportCanvases = [buildIdCardCanvas()];
+        } else if (state.activeTab === 'text') {
+          const rendered = renderTextToCanvases();
+          if (!rendered || !rendered.length) throw new Error('EMPTY_TAB');
+          exportCanvases = rendered;
+        }
+        if (!exportCanvases.length) throw new Error('EMPTY_TAB');
 
         let sigImg = null;
         if (state.exportSig && state.signatureDataUrl) {
@@ -3012,11 +3381,10 @@
 
         const { jsPDF } = window.jspdf;
         let doc = null;
-        const total = state.pages.length;
+        const total = exportCanvases.length;
 
         for (let i = 0; i < total; i++) {
-          const p = state.pages[i];
-          const base = p.processedCanvas || p.sourceCanvas;
+          const base = exportCanvases[i];
           const scale = Math.min(1, maxLong / Math.max(base.width, base.height));
           const ew = Math.max(100, Math.round(base.width * scale));
           const eh = Math.max(100, Math.round(base.height * scale));
@@ -3074,8 +3442,8 @@
       }
 
       async function exportPdf() {
-        if (!state.pages.length) return;
-        setLoading(true, `جارٍ تجهيز ملف PDF (${state.pages.length} صفحة)...`);
+        clearPreparedPdf();
+        setLoading(true, 'جارٍ تجهيز ملف PDF للقسم الحالي...');
         await nextFrame();
         try {
           const { doc, finalFileName } = await buildPdfDocument();
@@ -3089,7 +3457,7 @@
       }
 
       async function sharePdf() {
-        if (!state.pages.length) return;
+        clearPreparedPdf();
         setLoading(true, 'جارٍ تجهيز الملف للمشاركة...');
         await nextFrame();
         try {
@@ -3330,6 +3698,10 @@
       }
 
       async function buildTextPages(exportNow = false) {
+        if (exportNow) {
+          await exportPdf();
+          return;
+        }
         setLoading(true, 'جارٍ تنسيق النص وتحويله إلى صفحات عالية الجودة...');
         await nextFrame();
         try {
@@ -3346,31 +3718,31 @@
               thumbUrl: a4.toDataURL('image/jpeg', 0.72)
             });
           }
-          if (!$('pdfFileName').value.trim() || $('pdfFileName').value.trim() === 'مستند_ممسوح') {
-            const t = ($('txtDocTitle').value || '').trim();
-            if (t) $('pdfFileName').value = t;
-          }
           renderPagesList();
-          scheduleDraftSave();
           switchMainTab('docs');
-          if (exportNow) {
-            setLoading(false);
-            await exportPdf();
-          } else {
-            showToast(`تم إنشاء ${canvases.length} صفحة من النص وإضافتها`, 'success');
-          }
+          scheduleDraftSave();
+          showToast(`تم إنشاء ${canvases.length} صفحة من النص وإضافتها لقسم المستندات`, 'success');
         } finally {
           setLoading(false);
         }
       }
 
       function switchMainTab(tab) {
+        // Save filename belonging to outgoing tab & clear any previously prepared PDF buffer
+        state.tabFileNames[state.activeTab] = ($('pdfFileName').value || DEFAULT_NAMES[state.activeTab]).trim();
+        clearPreparedPdf();
+
+        state.activeTab = tab;
         $('tabDocsBtn').classList.toggle('active', tab === 'docs');
         $('tabIdBtn').classList.toggle('active', tab === 'id');
         $('tabTextBtn').classList.toggle('active', tab === 'text');
         $('docsSection').classList.toggle('hidden', tab !== 'docs');
         $('idSection').classList.toggle('hidden', tab !== 'id');
         $('textSection').classList.toggle('hidden', tab !== 'text');
+
+        // Load isolated default/saved filename for incoming tab
+        $('pdfFileName').value = state.tabFileNames[tab] || DEFAULT_NAMES[tab];
+        updateExportButtonsForTab();
       }
 
       // Bind Events
@@ -3380,8 +3752,8 @@
       $('btnBuildTextPages').addEventListener('click', () => buildTextPages(false));
       $('btnExportTextDirect').addEventListener('click', () => buildTextPages(true));
       ['txtDocTitle', 'txtDocSubtitle', 'txtDocBody', 'txtThemeSelect', 'txtFontSizeSelect', 'txtIncludeDate'].forEach((id) => {
-        $(id).addEventListener('input', scheduleDraftSave);
-        $(id).addEventListener('change', scheduleDraftSave);
+        $(id).addEventListener('input', () => { clearPreparedPdf(); updateExportButtonsForTab(); scheduleDraftSave(); });
+        $(id).addEventListener('change', () => { clearPreparedPdf(); updateExportButtonsForTab(); scheduleDraftSave(); });
       });
       $('watermarkText').addEventListener('input', (e) => { state.watermarkText = e.target.value; scheduleDraftSave(); });
 
@@ -3411,11 +3783,11 @@
       $('btnClearAll').addEventListener('click', () => {
         state.pages = [];
         renderPagesList();
-        clearSavedDraft();
+        clearSavedDraft('docs');
         showToast('تم مسح كل الصفحات والمسودة');
       });
 
-      $('pdfFileName').addEventListener('input', scheduleDraftSave);
+      $('pdfFileName').addEventListener('input', (e) => { state.tabFileNames[state.activeTab] = e.target.value; clearPreparedPdf(); scheduleDraftSave(); });
       $('pageSizeSelect').addEventListener('change', (e) => { state.pageSize = e.target.value; scheduleDraftSave(); });
       $('pageNumToggle').addEventListener('change', (e) => { state.pageNumbers = e.target.checked; scheduleDraftSave(); });
 
@@ -3530,6 +3902,11 @@
       $('contrastVal').addEventListener('input', (e) => {
         state.editor.contrast = parseInt(e.target.value, 10);
         $('contrastText').textContent = state.editor.contrast;
+        renderEnhancePreview();
+      });
+
+      $('wbToggle').addEventListener('change', (e) => {
+        state.editor.wb = e.target.checked;
         renderEnhancePreview();
       });
 
