@@ -1766,11 +1766,94 @@
         ];
       }
 
-      // Automatic Document Corner Detection
+      // Automatic Document Corner Detection (Otsu + Largest Component + Convex Hull + Shadow-Safe Edge Projection)
+      function otsuThreshold(scores) {
+        const hist = new Float64Array(256);
+        for (let i = 0; i < scores.length; i++) {
+          const v = Math.max(0, Math.min(255, Math.round(scores[i])));
+          hist[v]++;
+        }
+        const total = scores.length;
+        let sumAll = 0;
+        for (let t = 0; t < 256; t++) sumAll += t * hist[t];
+        let sumB = 0, wB = 0, maxVar = -1, thresh = 127;
+        for (let t = 0; t < 256; t++) {
+          wB += hist[t];
+          if (wB === 0) continue;
+          const wF = total - wB;
+          if (wF === 0) break;
+          sumB += t * hist[t];
+          const mB = sumB / wB;
+          const mF = (sumAll - sumB) / wF;
+          const varBetween = wB * wF * (mB - mF) * (mB - mF);
+          if (varBetween > maxVar) {
+            maxVar = varBetween;
+            thresh = t;
+          }
+        }
+        return thresh;
+      }
+
+      function computeConvexHull(pts) {
+        if (pts.length <= 3) return pts.slice();
+        const sorted = pts.slice().sort((a, b) => a.x !== b.x ? a.x - b.x : a.y - b.y);
+        const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+        const lower = [];
+        for (const p of sorted) {
+          while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+          lower.push(p);
+        }
+        const upper = [];
+        for (let i = sorted.length - 1; i >= 0; i--) {
+          const p = sorted[i];
+          while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+          upper.push(p);
+        }
+        lower.pop(); upper.pop();
+        return lower.concat(upper);
+      }
+
+      function simplifyHullTo4Corners(hull) {
+        const poly = hull.slice();
+        while (poly.length > 4) {
+          const n = poly.length;
+          let minArea = Infinity, dropIdx = 0;
+          for (let i = 0; i < n; i++) {
+            const a = poly[(i - 1 + n) % n];
+            const b = poly[i];
+            const c = poly[(i + 1) % n];
+            const area = Math.abs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) * 0.5;
+            if (area < minArea) {
+              minArea = area;
+              dropIdx = i;
+            }
+          }
+          poly.splice(dropIdx, 1);
+        }
+        return poly;
+      }
+
+      function orderQuadCCW(pts) {
+        const cx = pts.reduce((acc, p) => acc + p.x, 0) / 4;
+        const cy = pts.reduce((acc, p) => acc + p.y, 0) / 4;
+        const sorted = pts.slice().sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
+        let tlIdx = 0, minSum = Infinity;
+        for (let i = 0; i < 4; i++) {
+          const s = sorted[i].x + sorted[i].y;
+          if (s < minSum) { minSum = s; tlIdx = i; }
+        }
+        return [
+          sorted[tlIdx],
+          sorted[(tlIdx + 1) % 4],
+          sorted[(tlIdx + 2) % 4],
+          sorted[(tlIdx + 3) % 4]
+        ];
+      }
+
       function detectDocumentCorners(srcCanvas) {
         const w = srcCanvas.width;
         const h = srcCanvas.height;
-        const maxS = 260;
+        const maxS = 200;
         const scale = Math.min(1, maxS / Math.max(w, h));
         const sw = Math.max(32, Math.round(w * scale));
         const sh = Math.max(32, Math.round(h * scale));
@@ -1783,93 +1866,101 @@
         const data = tctx.getImageData(0, 0, sw, sh).data;
 
         const gray = new Float32Array(sw * sh);
+        const score = new Float32Array(sw * sh);
         for (let i = 0, p = 0; i < sw * sh; i++, p += 4) {
-          gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+          const r = data[p], g = data[p + 1], b = data[p + 2];
+          gray[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+          const sat = Math.max(r, g, b) - Math.min(r, g, b);
+          // Favor bright, low-saturation paper pixels over glossy colored desks
+          score[i] = Math.max(0, Math.min(255, gray[i] - sat * 0.55));
         }
 
-        let borderSum = 0, borderCnt = 0;
-        let centerSum = 0, centerCnt = 0;
+        // Step 1: Otsu threshold + largest connected component BFS
+        const thresh = otsuThreshold(score);
+        const mask = new Uint8Array(sw * sh);
+        for (let i = 0; i < sw * sh; i++) {
+          if (score[i] >= thresh) mask[i] = 1;
+        }
+
+        const visited = new Uint8Array(sw * sh);
+        const stack = new Int32Array(sw * sh);
+        let bestComp = [];
+        for (let i = 0; i < sw * sh; i++) {
+          if (!mask[i] || visited[i]) continue;
+          let sp = 0;
+          stack[sp++] = i;
+          visited[i] = 1;
+          const comp = [];
+          while (sp > 0) {
+            const cur = stack[--sp];
+            comp.push(cur);
+            const x = cur % sw;
+            const y = (cur - x) / sw;
+            if (x > 0 && mask[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = 1; stack[sp++] = cur - 1; }
+            if (x < sw - 1 && mask[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = 1; stack[sp++] = cur + 1; }
+            if (y > 0 && mask[cur - sw] && !visited[cur - sw]) { visited[cur - sw] = 1; stack[sp++] = cur - sw; }
+            if (y < sh - 1 && mask[cur + sw] && !visited[cur + sw]) { visited[cur + sw] = 1; stack[sp++] = cur + sw; }
+          }
+          if (comp.length > bestComp.length) bestComp = comp;
+        }
+
+        if (bestComp.length > sw * sh * 0.15) {
+          const inComp = new Uint8Array(sw * sh);
+          for (let i = 0; i < bestComp.length; i++) inComp[bestComp[i]] = 1;
+          const boundary = [];
+          for (let i = 0; i < bestComp.length; i++) {
+            const idx = bestComp[i];
+            const x = idx % sw;
+            const y = (idx - x) / sw;
+            if (x === 0 || x === sw - 1 || y === 0 || y === sh - 1 ||
+                !inComp[idx - 1] || !inComp[idx + 1] || !inComp[idx - sw] || !inComp[idx + sw]) {
+              boundary.push({ x, y });
+            }
+          }
+          const hull = computeConvexHull(boundary);
+          if (hull.length >= 4) {
+            const quadSmall = orderQuadCCW(simplifyHullTo4Corners(hull));
+            const borderHits = quadSmall.filter((p) => p.x <= 3 || p.x >= sw - 4 || p.y <= 3 || p.y >= sh - 4).length;
+            if (borderHits < 2) {
+              return quadSmall.map((p) => ({
+                x: Math.max(0, Math.min(w, p.x / scale)),
+                y: Math.max(0, Math.min(h, p.y / scale))
+              }));
+            }
+          }
+        }
+
+        // Step 2: Shadow-safe edge-projection fallback (when sunlit background causes Otsu to leak to photo border)
+        const hProf = new Float32Array(sh);
+        const vProf = new Float32Array(sw);
         for (let y = 0; y < sh; y++) {
           for (let x = 0; x < sw; x++) {
-            const v = gray[y * sw + x];
-            if (x < sw * 0.08 || x > sw * 0.92 || y < sh * 0.08 || y > sh * 0.92) {
-              borderSum += v; borderCnt++;
-            } else if (x > sw * 0.25 && x < sw * 0.75 && y > sh * 0.25 && y < sh * 0.75) {
-              centerSum += v; centerCnt++;
-            }
-          }
-        }
-        const borderMean = borderSum / Math.max(1, borderCnt);
-        const centerMean = centerSum / Math.max(1, centerCnt);
-        const paperIsBrighter = centerMean > borderMean + 12;
-
-        const grad = new Float32Array(sw * sh);
-        let maxG = 1;
-        for (let y = 1; y < sh - 1; y++) {
-          for (let x = 1; x < sw - 1; x++) {
             const i = y * sw + x;
-            const gx = -gray[i - sw - 1] + gray[i - sw + 1] - 2 * gray[i - 1] + 2 * gray[i + 1] - gray[i + sw - 1] + gray[i + sw + 1];
-            const gy = -gray[i - sw - 1] - 2 * gray[i - sw] - gray[i - sw + 1] + gray[i + sw - 1] + 2 * gray[i + sw] + gray[i + sw + 1];
-            const mag = Math.hypot(gx, gy);
-            grad[i] = mag;
-            if (mag > maxG) maxG = mag;
+            if (x < sw - 1) vProf[x] += Math.abs(gray[i + 1] - gray[i]);
+            if (y < sh - 1) hProf[y] += Math.abs(gray[i + sw] - gray[i]);
           }
         }
-
-        const mask = new Uint8Array(sw * sh);
-        if (paperIsBrighter) {
-          const thresh = borderMean + (centerMean - borderMean) * 0.42;
-          for (let i = 0; i < sw * sh; i++) {
-            if (gray[i] >= thresh) mask[i] = 1;
+        const argMaxRange = (arr, a, b) => {
+          let best = a, bv = -1;
+          for (let i = a; i < b; i++) {
+            if (arr[i] > bv) { bv = arr[i]; best = i; }
           }
-        } else {
-          const gThresh = Math.max(42, maxG * 0.22);
-          for (let i = 0; i < sw * sh; i++) {
-            if (grad[i] >= gThresh) mask[i] = 1;
-          }
+          return best;
+        };
+        const top = argMaxRange(hProf, 2, Math.floor(sh * 0.32));
+        const bot = argMaxRange(hProf, Math.floor(sh * 0.68), sh - 2);
+        const left = argMaxRange(vProf, 2, Math.floor(sw * 0.32));
+        const right = argMaxRange(vProf, Math.floor(sw * 0.68), sw - 2);
+
+        if (right - left > sw * 0.4 && bot - top > sh * 0.4) {
+          return [
+            { x: left / scale, y: top / scale },
+            { x: right / scale, y: top / scale },
+            { x: right / scale, y: bot / scale },
+            { x: left / scale, y: bot / scale }
+          ];
         }
-
-        const pts = [];
-        for (let y = 2; y < sh - 2; y += 2) {
-          for (let x = 2; x < sw - 2; x += 2) {
-            const i = y * sw + x;
-            if (!mask[i]) continue;
-            if (!mask[i - 1] || !mask[i + 1] || !mask[i - sw] || !mask[i + sw]) {
-              pts.push({ x, y });
-            }
-          }
-        }
-
-        if (pts.length < 24) return fullFrameCorners(w, h, 0.04);
-
-        let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity;
-        let tl = pts[0], br = pts[0], tr = pts[0], bl = pts[0];
-        for (let i = 0; i < pts.length; i++) {
-          const p = pts[i];
-          const s = p.x + p.y;
-          const d = p.y - p.x;
-          if (s < minSum) { minSum = s; tl = p; }
-          if (s > maxSum) { maxSum = s; br = p; }
-          if (d < minDiff) { minDiff = d; tr = p; }
-          if (d > maxDiff) { maxDiff = d; bl = p; }
-        }
-
-        const quad = [tl, tr, br, bl].map((p) => ({ x: p.x / scale, y: p.y / scale }));
-        const area = Math.abs(
-          (quad[0].x * quad[1].y - quad[1].x * quad[0].y) +
-          (quad[1].x * quad[2].y - quad[2].x * quad[1].y) +
-          (quad[2].x * quad[3].y - quad[3].x * quad[2].y) +
-          (quad[3].x * quad[0].y - quad[0].x * quad[3].y)
-        ) * 0.5;
-
-        if (area < w * h * 0.14 || area > w * h * 0.995) {
-          return fullFrameCorners(w, h, 0.04);
-        }
-
-        return orderCorners(quad.map((p) => ({
-          x: Math.max(0, Math.min(w, p.x)),
-          y: Math.max(0, Math.min(h, p.y))
-        })));
+        return fullFrameCorners(w, h, 0.04);
       }
 
       // Homography
@@ -1992,65 +2083,110 @@
         }
       }
 
+      function dilateSeparable(src, w, h, r) {
+        const tmp = new Float32Array(w * h);
+        const dst = new Float32Array(w * h);
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          for (let x = 0; x < w; x++) {
+            let m = 0;
+            const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
+            for (let xx = x0; xx <= x1; xx++) { const v = src[row + xx]; if (v > m) m = v; }
+            tmp[row + x] = m;
+          }
+        }
+        for (let x = 0; x < w; x++) {
+          for (let y = 0; y < h; y++) {
+            let m = 0;
+            const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
+            for (let yy = y0; yy <= y1; yy++) { const v = tmp[yy * w + x]; if (v > m) m = v; }
+            dst[y * w + x] = m;
+          }
+        }
+        return dst;
+      }
+
+      function erodeSeparable(src, w, h, r) {
+        const tmp = new Float32Array(w * h);
+        const dst = new Float32Array(w * h);
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          for (let x = 0; x < w; x++) {
+            let m = 255;
+            const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
+            for (let xx = x0; xx <= x1; xx++) { const v = src[row + xx]; if (v < m) m = v; }
+            tmp[row + x] = m;
+          }
+        }
+        for (let x = 0; x < w; x++) {
+          for (let y = 0; y < h; y++) {
+            let m = 255;
+            const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
+            for (let yy = y0; yy <= y1; yy++) { const v = tmp[yy * w + x]; if (v < m) m = v; }
+            dst[y * w + x] = m;
+          }
+        }
+        return dst;
+      }
+
+      // Per-channel sharp-edge morphological illumination map (removes cool blue shadow tints & keeps crisp edges!)
       function estimateIlluminationMap(canvas) {
         const w = canvas.width, h = canvas.height;
-        const maxS = 140;
+        const maxS = 260;
         const scale = Math.min(1, maxS / Math.max(w, h));
-        const sw = Math.max(16, Math.round(w * scale));
-        const sh = Math.max(16, Math.round(h * scale));
+        const sw = Math.max(32, Math.round(w * scale));
+        const sh = Math.max(32, Math.round(h * scale));
 
         const tmp = document.createElement('canvas');
         tmp.width = sw; tmp.height = sh;
-        const tctx = tmp.getContext('2d');
-        tctx.drawImage(canvas, 0, 0, sw, sh);
-        const sData = tctx.getImageData(0, 0, sw, sh).data;
+        tmp.getContext('2d').drawImage(canvas, 0, 0, sw, sh);
+        const sData = tmp.getContext('2d').getImageData(0, 0, sw, sh).data;
 
-        const raw = new Float32Array(sw * sh);
+        const rCh = new Float32Array(sw * sh);
+        const gCh = new Float32Array(sw * sh);
+        const bCh = new Float32Array(sw * sh);
         for (let i = 0, p = 0; i < sw * sh; i++, p += 4) {
-          raw[i] = Math.max(sData[p], sData[p + 1], sData[p + 2]);
+          rCh[i] = sData[p];
+          gCh[i] = sData[p + 1];
+          bCh[i] = sData[p + 2];
         }
 
-        const dilR = Math.max(3, Math.round(Math.min(sw, sh) * 0.045));
-        const dil1 = new Float32Array(sw * sh);
-        const dil2 = new Float32Array(sw * sh);
-        for (let y = 0; y < sh; y++) {
-          for (let x = 0; x < sw; x++) {
-            let m = 0;
-            for (let xx = Math.max(0, x - dilR); xx <= Math.min(sw - 1, x + dilR); xx++) {
-              const v = raw[y * sw + xx]; if (v > m) m = v;
-            }
-            dil1[y * sw + x] = m;
-          }
-        }
-        for (let x = 0; x < sw; x++) {
-          for (let y = 0; y < sh; y++) {
-            let m = 0;
-            for (let yy = Math.max(0, y - dilR); yy <= Math.min(sh - 1, y + dilR); yy++) {
-              const v = dil1[yy * sw + x]; if (v > m) m = v;
-            }
-            dil2[y * sw + x] = m;
-          }
-        }
+        const buildCh = (ch) => {
+          const d1 = dilateSeparable(ch, sw, sh, 4);
+          const e1 = erodeSeparable(d1, sw, sh, 1);
+          const d2 = dilateSeparable(e1, sw, sh, 1);
+          const b1 = new Float32Array(sw * sh);
+          const b2 = new Float32Array(sw * sh);
+          boxBlur1D(d2, b1, sw, sh, 1, true);
+          boxBlur1D(b1, b2, sw, sh, 1, false);
+          return b2;
+        };
 
-        const blurR = Math.max(4, Math.round(Math.min(sw, sh) * 0.06));
-        const b1 = new Float32Array(sw * sh);
-        const b2 = new Float32Array(sw * sh);
-        boxBlur1D(dil2, b1, sw, sh, blurR, true);
-        boxBlur1D(b1, b2, sw, sh, blurR, false);
-        boxBlur1D(b2, b1, sw, sh, blurR, true);
-        boxBlur1D(b1, b2, sw, sh, blurR, false);
-        return { map: b2, sw, sh };
+        return {
+          r: buildCh(rCh),
+          g: buildCh(gCh),
+          b: buildCh(bCh),
+          sw,
+          sh
+        };
       }
 
-      function sampleMap(illum, nx, ny) {
-        const x = nx * (illum.sw - 1), y = ny * (illum.sh - 1);
+      function sampleCh(arr, sw, sh, nx, ny) {
+        const x = nx * (sw - 1), y = ny * (sh - 1);
         const x0 = Math.floor(x), y0 = Math.floor(y);
-        const x1 = Math.min(illum.sw - 1, x0 + 1), y1 = Math.min(illum.sh - 1, y0 + 1);
+        const x1 = Math.min(sw - 1, x0 + 1), y1 = Math.min(sh - 1, y0 + 1);
         const dx = x - x0, dy = y - y0;
-        const m = illum.map;
-        const top = m[y0 * illum.sw + x0] * (1 - dx) + m[y0 * illum.sw + x1] * dx;
-        const bot = m[y1 * illum.sw + x0] * (1 - dx) + m[y1 * illum.sw + x1] * dx;
-        return Math.max(40, top * (1 - dy) + bot * dy);
+        const top = arr[y0 * sw + x0] * (1 - dx) + arr[y0 * sw + x1] * dx;
+        const bot = arr[y1 * sw + x0] * (1 - dx) + arr[y1 * sw + x1] * dx;
+        return Math.max(45, top * (1 - dy) + bot * dy);
+      }
+
+      function sampleMapRGB(illum, nx, ny) {
+        return [
+          sampleCh(illum.r, illum.sw, illum.sh, nx, ny),
+          sampleCh(illum.g, illum.sw, illum.sh, nx, ny),
+          sampleCh(illum.b, illum.sw, illum.sh, nx, ny)
+        ];
       }
 
       function applySharpen(imgData, amountPct) {
@@ -2091,8 +2227,9 @@
             let r = d[p], g = d[p + 1], b = d[p + 2];
             if (illum) {
               const y = Math.floor(i / w), x = i - y * w;
-              const L = sampleMap(illum, x / Math.max(1, w - 1), y / Math.max(1, h - 1));
-              const gain = 1 + ((248 / L) - 1) * strength;
+              const [lr, lg, lb] = sampleMapRGB(illum, x / Math.max(1, w - 1), y / Math.max(1, h - 1));
+              const L = Math.max(lr, lg, lb);
+              const gain = 1 + (Math.min(3.2, 249 / L) - 1) * strength;
               r *= gain; g *= gain; b *= gain;
             }
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -2135,11 +2272,21 @@
 
             if (illum) {
               const nx = w > 1 ? x / (w - 1) : 0;
-              const L = sampleMap(illum, nx, ny);
-              const targetW = filter === 'colorScan' ? 255 : 249;
-              const rawGain = Math.min(2.8, targetW / L);
-              const gain = 1 + (rawGain - 1) * strength;
-              r *= gain; g *= gain; b *= gain;
+              const [lr, lg, lb] = sampleMapRGB(illum, nx, ny);
+              const targetW = filter === 'colorScan' ? 255 : 250;
+              const Lmax = Math.max(lr, lg, lb);
+              const gainScalar = Math.min(3.2, Math.max(0.9, targetW / Lmax));
+              const gR = Math.min(3.2, Math.max(0.9, targetW / lr));
+              const gG = Math.min(3.2, Math.max(0.9, targetW / lg));
+              const gB = Math.min(3.2, Math.max(0.9, targetW / lb));
+              const cMax = Math.max(r, g, b);
+              const cMin = Math.min(r, g, b);
+              const sat = (cMax - cMin) / Math.max(cMax, 1);
+              // Paper gets per-channel white-balance (removes cool blue shadow tint); colored ink/stamps preserve exact hues!
+              const cw = Math.max(0, Math.min(1, (sat - 0.16) / 0.18));
+              r *= 1 + ((gR * (1 - cw) + gainScalar * cw) - 1) * strength;
+              g *= 1 + ((gG * (1 - cw) + gainScalar * cw) - 1) * strength;
+              b *= 1 + ((gB * (1 - cw) + gainScalar * cw) - 1) * strength;
             }
 
             if (filter === 'colorScan') {
