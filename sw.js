@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ahmed-scanner-v15';
+const CACHE_NAME = 'ahmed-scanner-v16';
 const ASSETS = [
   './',
   './index.html',
@@ -25,13 +25,31 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request).then((resp) => {
+  const req = event.request;
+  const isHtml = req.mode === 'navigate' || (req.headers.get('accept') || '').includes('text/html');
+
+  // Network-first for HTML so updates on GitHub appear immediately (with offline cache fallback)
+  if (isHtml) {
+    event.respondWith(
+      fetch(req).then((resp) => {
         if (resp && resp.status === 200) {
           const copy = resp.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return resp;
+      }).catch(() => caches.match(req).then((c) => c || caches.match('./index.html')))
+    );
+    return;
+  }
+
+  // Cache-first for static local assets (jspdf, icons, manifest)
+  event.respondWith(
+    caches.match(req).then((cached) => {
+      if (cached) return cached;
+      return fetch(req).then((resp) => {
+        if (resp && resp.status === 200) {
+          const copy = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
         }
         return resp;
       }).catch(() => cached);
