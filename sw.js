@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ahmed-scanner-v9';
+const CACHE_NAME = 'ahmed-scanner-v14';
 const ASSETS = [
   './',
   './index.html',
@@ -6,7 +6,7 @@ const ASSETS = [
   './icon-192.png',
   './icon-512.png',
   './icon-maskable-512.png',
-  'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js'
+  './jspdf.umd.min.js'
 ];
 
 self.addEventListener('install', (event) => {

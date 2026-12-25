@@ -4,11 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="theme-color" content="#0f5132" />
-  <link rel="manifest" href="manifest.json" />
-  <link rel="icon" type="image/png" href="icon-192.png" />
-  <link rel="apple-touch-icon" href="icon-192.png" />
   <title>سكانر أحمد زين | تحويل الورق إلى PDF</title>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script src="./jspdf.umd.min.js"></script>
   <style>
     :root {
       --bg: #f4f6f5;
@@ -1105,7 +1102,7 @@
       <section id="textSection" class="hidden" style="display:flex; flex-direction:column; gap:14px;">
         <div class="card">
           <div class="card-title">
-            <span>تحويل نص إلى PDF احترافي محمي</span>
+            <span>تحويل نص إلى PDF مصوّر (يمنع التعديل المباشر، غير مشفّر ضد الـ OCR)</span>
             <span class="autosave-note">🔒 مدمج داخل البكسلات</span>
           </div>
 
@@ -1235,7 +1232,7 @@
 
         <div class="toggle-row">
           <div>
-            <strong style="font-size:0.86rem; display:block;">علامة مائية مائلة مدمجة بالحماية</strong>
+            <strong style="font-size:0.86rem; display:block;">علامة مائية مائلة مدمجة بالصورة</strong>
             <span class="muted" style="font-size:0.74rem;">تُدمج داخل بكسلات الصورة (ليست طبقة قابلة للحذف)</span>
           </div>
           <label class="switch" aria-label="تفعيل العلامة المائية">
@@ -1543,6 +1540,334 @@
         $('btnSharePdf').disabled = !ready;
       }
 
+
+      // Lossless Blob helpers (stores each source image ONCE in IndexedDB — zero JPEG re-compression!)
+      function canvasToPngBlob(canvas) {
+        return new Promise((resolve, reject) => {
+          if (canvas.toBlob) {
+            canvas.toBlob((b) => b ? resolve(b) : reject(new Error('BLOB_FAIL')), 'image/png');
+          } else {
+            reject(new Error('NO_TOBLOB'));
+          }
+        });
+      }
+
+      function loadCanvasFromBlob(blob) {
+        return new Promise((resolve, reject) => {
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            const c = document.createElement('canvas');
+            c.width = img.naturalWidth;
+            c.height = img.naturalHeight;
+            c.getContext('2d').drawImage(img, 0, 0);
+            URL.revokeObjectURL(url);
+            resolve(c);
+          };
+          img.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+          img.src = url;
+        });
+      }
+
+      // Inline Web Worker for non-blocking image enhancement (with safe sync fallback)
+      const _imgWorkerCode = `
+        function boxBlur1D(src, dst, w, h, r, horiz) {
+          const inv = 1 / (r * 2 + 1);
+          if (horiz) {
+            for (let y = 0; y < h; y++) {
+              const row = y * w;
+              let sum = 0;
+              for (let k = -r; k <= r; k++) sum += src[row + Math.max(0, Math.min(w - 1, k))];
+              dst[row] = sum * inv;
+              for (let x = 1; x < w; x++) {
+                const addIdx = Math.min(w - 1, x + r);
+                const subIdx = Math.max(0, x - r - 1);
+                sum += src[row + addIdx] - src[row + subIdx];
+                dst[row + x] = sum * inv;
+              }
+            }
+          } else {
+            for (let x = 0; x < w; x++) {
+              let sum = 0;
+              for (let k = -r; k <= r; k++) sum += src[Math.max(0, Math.min(h - 1, k)) * w + x];
+              dst[x] = sum * inv;
+              for (let y = 1; y < h; y++) {
+                const addIdx = Math.min(h - 1, y + r);
+                const subIdx = Math.max(0, y - r - 1);
+                sum += src[addIdx * w + x] - src[subIdx * w + x];
+                dst[y * w + x] = sum * inv;
+              }
+            }
+          }
+        }
+        function dilateSeparable(ch, w, h, r) {
+          const tmp = new Float32Array(w * h);
+          const out = new Float32Array(w * h);
+          for (let y = 0; y < h; y++) {
+            const row = y * w;
+            for (let x = 0; x < w; x++) {
+              let mx = 0;
+              const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
+              for (let k = x0; k <= x1; k++) { const v = ch[row + k]; if (v > mx) mx = v; }
+              tmp[row + x] = mx;
+            }
+          }
+          for (let x = 0; x < w; x++) {
+            for (let y = 0; y < h; y++) {
+              let mx = 0;
+              const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
+              for (let k = y0; k <= y1; k++) { const v = tmp[k * w + x]; if (v > mx) mx = v; }
+              out[y * w + x] = mx;
+            }
+          }
+          return out;
+        }
+        function erodeSeparable(ch, w, h, r) {
+          const tmp = new Float32Array(w * h);
+          const out = new Float32Array(w * h);
+          for (let y = 0; y < h; y++) {
+            const row = y * w;
+            for (let x = 0; x < w; x++) {
+              let mn = 255;
+              const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
+              for (let k = x0; k <= x1; k++) { const v = ch[row + k]; if (v < mn) mn = v; }
+              tmp[row + x] = mn;
+            }
+          }
+          for (let x = 0; x < w; x++) {
+            for (let y = 0; y < h; y++) {
+              let mn = 255;
+              const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
+              for (let k = y0; k <= y1; k++) { const v = tmp[k * w + x]; if (v < mn) mn = v; }
+              out[y * w + x] = mn;
+            }
+          }
+          return out;
+        }
+        function downsampleRGB(d, w, h, maxS) {
+          const scale = Math.min(1, maxS / Math.max(w, h));
+          const sw = Math.max(32, Math.round(w * scale));
+          const sh = Math.max(32, Math.round(h * scale));
+          const rCh = new Float32Array(sw * sh);
+          const gCh = new Float32Array(sw * sh);
+          const bCh = new Float32Array(sw * sh);
+          for (let y = 0; y < sh; y++) {
+            const sy = Math.min(h - 1, Math.floor((y + 0.5) * h / sh));
+            for (let x = 0; x < sw; x++) {
+              const sx = Math.min(w - 1, Math.floor((x + 0.5) * w / sw));
+              const p = (sy * w + sx) * 4;
+              const i = y * sw + x;
+              rCh[i] = d[p]; gCh[i] = d[p + 1]; bCh[i] = d[p + 2];
+            }
+          }
+          const buildCh = (ch) => {
+            const d1 = dilateSeparable(ch, sw, sh, 4);
+            const e1 = erodeSeparable(d1, sw, sh, 4);
+            const b1 = new Float32Array(sw * sh);
+            const b2 = new Float32Array(sw * sh);
+            boxBlur1D(e1, b1, sw, sh, 1, true);
+            boxBlur1D(b1, b2, sw, sh, 1, false);
+            return b2;
+          };
+          return { r: buildCh(rCh), g: buildCh(gCh), b: buildCh(bCh), sw, sh };
+        }
+        function sampleCh(arr, sw, sh, nx, ny) {
+          const x = nx * (sw - 1), y = ny * (sh - 1);
+          const x0 = Math.floor(x), y0 = Math.floor(y);
+          const x1 = Math.min(sw - 1, x0 + 1), y1 = Math.min(sh - 1, y0 + 1);
+          const dx = x - x0, dy = y - y0;
+          const top = arr[y0 * sw + x0] * (1 - dx) + arr[y0 * sw + x1] * dx;
+          const bot = arr[y1 * sw + x0] * (1 - dx) + arr[y1 * sw + x1] * dx;
+          return Math.max(45, top * (1 - dy) + bot * dy);
+        }
+        function applySharpenBuf(d, w, h, pct) {
+          const amt = (pct / 100) * 0.55;
+          if (amt <= 0.01) return;
+          const copy = new Uint8ClampedArray(d);
+          for (let y = 1; y < h - 1; y++) {
+            for (let x = 1; x < w - 1; x++) {
+              const idx = (y * w + x) * 4;
+              for (let c = 0; c < 3; c++) {
+                const center = copy[idx + c];
+                const blur = (copy[idx + c - 4] + copy[idx + c + 4] + copy[idx + c - w * 4] + copy[idx + c + w * 4]) * 0.25;
+                const val = center + (center - blur) * amt;
+                d[idx + c] = val < 0 ? 0 : (val > 255 ? 255 : val);
+              }
+            }
+          }
+        }
+        self.onmessage = (e) => {
+          const { id, buf, w, h, filter, shadowPct, sharpnessPct, brightnessVal, contrastVal, wbEnabled } = e.data;
+          const d = new Uint8ClampedArray(buf);
+          const needIllum = filter !== 'original' && shadowPct > 0;
+          const illum = needIllum ? downsampleRGB(d, w, h, 320) : null;
+          const strength = shadowPct / 100;
+          const cFactor = contrastVal !== 0 ? (259 * (contrastVal + 255)) / (255 * (259 - contrastVal)) : 1;
+
+          if (filter === 'bw') {
+            const gray = new Uint8ClampedArray(w * h);
+            for (let i = 0, p = 0; i < w * h; i++, p += 4) {
+              let r = d[p], g = d[p + 1], b = d[p + 2];
+              if (illum) {
+                const y = Math.floor(i / w), x = i - y * w;
+                const nx = w > 1 ? x / (w - 1) : 0, ny = h > 1 ? y / (h - 1) : 0;
+                const lr = sampleCh(illum.r, illum.sw, illum.sh, nx, ny);
+                const lg = sampleCh(illum.g, illum.sw, illum.sh, nx, ny);
+                const lb = sampleCh(illum.b, illum.sw, illum.sh, nx, ny);
+                const L = Math.max(lr, lg, lb);
+                const gain = 1 + (Math.min(3.2, 249 / L) - 1) * strength;
+                r *= gain; g *= gain; b *= gain;
+              }
+              let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+              lum = (lum - 128) * cFactor + 128 + brightnessVal;
+              gray[i] = Math.max(0, Math.min(255, Math.round(lum)));
+            }
+            const stride = w + 1;
+            const integral = new Uint32Array(stride * (h + 1));
+            for (let y = 0; y < h; y++) {
+              let rowSum = 0;
+              for (let x = 0; x < w; x++) {
+                rowSum += gray[y * w + x];
+                integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + rowSum;
+              }
+            }
+            const win = Math.max(12, Math.round(Math.min(w, h) / 28));
+            const half = Math.floor(win / 2);
+            const t = 0.14;
+            for (let y = 0; y < h; y++) {
+              const y0 = Math.max(0, y - half), y1 = Math.min(h - 1, y + half);
+              for (let x = 0; x < w; x++) {
+                const x0 = Math.max(0, x - half), x1 = Math.min(w - 1, x + half);
+                const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+                const sum = integral[(y1 + 1) * stride + (x1 + 1)] - integral[y0 * stride + (x1 + 1)] - integral[(y1 + 1) * stride + x0] + integral[y0 * stride + x0];
+                const v = gray[y * w + x] * area < sum * (1 - t) ? 18 : 255;
+                const p = (y * w + x) * 4;
+                d[p] = v; d[p + 1] = v; d[p + 2] = v;
+              }
+            }
+          } else {
+            for (let y = 0; y < h; y++) {
+              const ny = h > 1 ? y / (h - 1) : 0;
+              for (let x = 0; x < w; x++) {
+                const p = (y * w + x) * 4;
+                let r = d[p], g = d[p + 1], b = d[p + 2];
+                if (illum) {
+                  const nx = w > 1 ? x / (w - 1) : 0;
+                  const lr = sampleCh(illum.r, illum.sw, illum.sh, nx, ny);
+                  const lg = sampleCh(illum.g, illum.sw, illum.sh, nx, ny);
+                  const lb = sampleCh(illum.b, illum.sw, illum.sh, nx, ny);
+                  const targetW = filter === 'colorScan' ? 255 : 250;
+                  const Lmax = Math.max(lr, lg, lb);
+                  const gs = Math.min(3.2, Math.max(0.9, targetW / Lmax));
+                  const gR = Math.min(3.2, Math.max(0.9, targetW / lr));
+                  const gG = Math.min(3.2, Math.max(0.9, targetW / lg));
+                  const gB = Math.min(3.2, Math.max(0.9, targetW / lb));
+                  const cMax = Math.max(r, g, b), cMin = Math.min(r, g, b);
+                  const sat = (cMax - cMin) / Math.max(cMax, 1);
+                  const bgMax = Math.max(lr, lg, lb), bgMin = Math.min(lr, lg, lb);
+                  const bgSat = (bgMax - bgMin) / Math.max(bgMax, 1);
+                  const nr = r / Math.max(lr, 1), ng = g / Math.max(lg, 1), nb = b / Math.max(lb, 1);
+                  const nMax = Math.max(nr, ng, nb), nMin = Math.min(nr, ng, nb);
+                  const relSat = (nMax - nMin) / Math.max(nMax, 0.01);
+                  const colorScore = Math.max(relSat, bgSat >= 0.36 ? sat : 0);
+                  const cw = Math.max(0, Math.min(1, (colorScore - 0.14) / 0.16));
+                  const effStrength = strength * (1 - cw * 0.72);
+                  const tR = wbEnabled ? (gR * (1 - cw) + gs * cw) : gs;
+                  const tG = wbEnabled ? (gG * (1 - cw) + gs * cw) : gs;
+                  const tB = wbEnabled ? (gB * (1 - cw) + gs * cw) : gs;
+                  r *= 1 + (tR - 1) * effStrength;
+                  g *= 1 + (tG - 1) * effStrength;
+                  b *= 1 + (tB - 1) * effStrength;
+                  if (filter === 'keepColor' && colorScore < 0.14 && strength >= 0.5) {
+                    const lumP = 0.299 * r + 0.587 * g + 0.114 * b;
+                    if (lumP > 192 && lumP < 252) {
+                      const lift = (lumP - 192) / 60;
+                      const target = lumP + (252 - lumP) * lift * 0.60 * strength;
+                      const f = target / Math.max(lumP, 1);
+                      r *= f; g *= f; b *= f;
+                    }
+                  }
+                }
+                if (filter === 'colorScan') {
+                  const applyS = (v) => {
+                    v = (v - 128) * 1.16 + 134;
+                    if (v > 236) v = 236 + (v - 236) * 1.4;
+                    return Math.max(0, Math.min(255, v));
+                  };
+                  r = applyS(r); g = applyS(g); b = applyS(b);
+                  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                  r = lum + (r - lum) * 1.18; g = lum + (g - lum) * 1.18; b = lum + (b - lum) * 1.18;
+                } else if (filter === 'grayscale') {
+                  const lum = (0.299 * r + 0.587 * g + 0.114 * b - 128) * 1.15 + 134;
+                  r = lum; g = lum; b = lum;
+                }
+                if (brightnessVal !== 0 || contrastVal !== 0) {
+                  r = (r - 128) * cFactor + 128 + brightnessVal;
+                  g = (g - 128) * cFactor + 128 + brightnessVal;
+                  b = (b - 128) * cFactor + 128 + brightnessVal;
+                }
+                d[p] = r < 0 ? 0 : (r > 255 ? 255 : Math.round(r));
+                d[p + 1] = g < 0 ? 0 : (g > 255 ? 255 : Math.round(g));
+                d[p + 2] = b < 0 ? 0 : (b > 255 ? 255 : Math.round(b));
+              }
+            }
+            if (filter !== 'original' && sharpnessPct > 0) applySharpenBuf(d, w, h, sharpnessPct);
+          }
+          self.postMessage({ id, buf: d.buffer }, [d.buffer]);
+        };
+      `;
+      let _imgWorker = null;
+      let _workerSeq = 0;
+      const _workerPending = new Map();
+      function getImgWorker() {
+        if (_imgWorker) return _imgWorker;
+        try {
+          const wUrl = URL.createObjectURL(new Blob([_imgWorkerCode], { type: 'application/javascript' }));
+          _imgWorker = new Worker(wUrl);
+          _imgWorker.onmessage = (e) => {
+            const cb = _workerPending.get(e.data.id);
+            if (cb) { _workerPending.delete(e.data.id); cb.resolve(e.data.buf); }
+          };
+          _imgWorker.onerror = () => {
+            for (const cb of _workerPending.values()) cb.reject(new Error('WORKER_ERR'));
+            _workerPending.clear();
+            _imgWorker = null;
+          };
+          return _imgWorker;
+        } catch (err) {
+          return null;
+        }
+      }
+
+      async function processPageCanvasAsync(warpedCanvas, filter, shadowPct = 85, sharpnessPct = 25, brightnessVal = 0, contrastVal = 0, wbEnabled = true) {
+        if (filter === 'original' && shadowPct === 0 && brightnessVal === 0 && contrastVal === 0) return cloneCanvas(warpedCanvas);
+        const worker = getImgWorker();
+        if (!worker) return processPageCanvas(warpedCanvas, filter, shadowPct, sharpnessPct, brightnessVal, contrastVal, wbEnabled);
+        try {
+          const out = cloneCanvas(warpedCanvas);
+          const ctx = out.getContext('2d');
+          const imgData = ctx.getImageData(0, 0, out.width, out.height);
+          const id = ++_workerSeq;
+          const resBuf = await new Promise((resolve, reject) => {
+            _workerPending.set(id, { resolve, reject });
+            worker.postMessage({
+              id, buf: imgData.data.buffer, w: out.width, h: out.height,
+              filter, shadowPct, sharpnessPct, brightnessVal, contrastVal, wbEnabled
+            }, [imgData.data.buffer]);
+          });
+          ctx.putImageData(new ImageData(new Uint8ClampedArray(resBuf), out.width, out.height), 0, 0);
+          return out;
+        } catch (err) {
+          return processPageCanvas(warpedCanvas, filter, shadowPct, sharpnessPct, brightnessVal, contrastVal, wbEnabled);
+        }
+      }
+
+      async function renderPageOutputsAsync(page, maxDim = 1600) {
+        const warped = warpPerspective(page.sourceCanvas, page.corners, maxDim, page.dewarp || 0);
+        page.processedCanvas = await processPageCanvasAsync(warped, page.filter, page.shadow, page.sharpness ?? 25, page.brightness || 0, page.contrast || 0, page.wb !== false);
+        page.thumbUrl = page.processedCanvas.toDataURL('image/jpeg', 0.72);
+      }
+
       // IndexedDB Auto-Save (separate key per tab!)
       function openDraftDB() {
         return new Promise((resolve, reject) => {
@@ -1560,27 +1885,127 @@
       }
 
       let saveDraftTimer = null;
-      function scheduleDraftSave() {
-        clearTimeout(saveDraftTimer);
-        saveDraftTimer = setTimeout(saveDraftNow, 500);
+      const SETTINGS_KEY = 'ahmed_scanner_settings_v1';
+      function saveGlobalSettings() {
+        try {
+          const payload = {
+            globalFilter: state.globalFilter,
+            quality: state.quality,
+            pageSize: state.pageSize,
+            watermark: state.watermark,
+            watermarkText: state.watermarkText,
+            watermarkOpacity: state.watermarkOpacity,
+            pageNumbers: state.pageNumbers,
+            exportSig: state.exportSig,
+            sigPosition: state.sigPosition
+          };
+          localStorage.setItem(SETTINGS_KEY, JSON.stringify(payload));
+        } catch (err) {
+          // ignore localStorage quota/privacy mode errors
+        }
+      }
+
+      function loadGlobalSettings() {
+        try {
+          const raw = localStorage.getItem(SETTINGS_KEY);
+          if (!raw) return false;
+          const s = JSON.parse(raw);
+          if (s.globalFilter) {
+            state.globalFilter = s.globalFilter;
+            document.querySelectorAll('#globalFilterRow .filter-chip').forEach((c) => c.classList.toggle('active', c.dataset.filter === state.globalFilter));
+          }
+          if (s.quality) {
+            state.quality = s.quality;
+            document.querySelectorAll('.quality-opt').forEach((o) => o.classList.toggle('active', o.dataset.quality === state.quality));
+          }
+          if (s.pageSize) {
+            state.pageSize = s.pageSize;
+            $('pageSizeSelect').value = s.pageSize;
+          }
+          if (typeof s.watermark === 'boolean') {
+            state.watermark = s.watermark;
+            $('watermarkToggle').checked = s.watermark;
+            $('watermarkOpacityWrap').classList.toggle('hidden', !s.watermark);
+          }
+          if (typeof s.watermarkText === 'string') {
+            state.watermarkText = s.watermarkText;
+            $('watermarkText').value = s.watermarkText;
+          }
+          if (typeof s.watermarkOpacity === 'number') {
+            state.watermarkOpacity = s.watermarkOpacity;
+            const pct = Math.round(s.watermarkOpacity * 100);
+            $('watermarkOpacity').value = pct;
+            $('wmOpacityVal').textContent = pct + '%';
+          }
+          if (typeof s.pageNumbers === 'boolean') {
+            state.pageNumbers = s.pageNumbers;
+            $('pageNumToggle').checked = s.pageNumbers;
+          }
+          if (typeof s.exportSig === 'boolean') {
+            state.exportSig = s.exportSig;
+            $('exportSigToggle').checked = s.exportSig;
+          }
+          if (s.sigPosition) {
+            state.sigPosition = s.sigPosition;
+            $('sigPositionSelect').value = s.sigPosition;
+          }
+          return true;
+        } catch (err) {
+          return false;
+        }
+      }
+
+      const saveDraftTimers = { docs: null, id: null, text: null };
+      function scheduleDraftSave(targetTab) {
+        clearPreparedPdf();
+        saveGlobalSettings();
+        const t = targetTab || state.activeTab;
+        clearTimeout(saveDraftTimers[t]);
+        saveDraftTimers[t] = setTimeout(() => {
+          saveDraftTimers[t] = null;
+          saveDraftNow(t);
+        }, 450);
+      }
+
+      function flushPendingDrafts() {
+        ['docs', 'id', 'text'].forEach((t) => {
+          if (saveDraftTimers[t]) {
+            clearTimeout(saveDraftTimers[t]);
+            saveDraftTimers[t] = null;
+            saveDraftNow(t);
+          }
+        });
       }
 
       function draftKeyFor(tab) {
         return 'draft_' + tab;
       }
 
-      async function saveDraftNow() {
-        clearPreparedPdf();
+      async function saveDraftNow(targetTab) {
+        saveGlobalSettings();
         try {
           const db = await openDraftDB();
           const tx = db.transaction(IDB_STORE, 'readwrite');
           const store = tx.objectStore(IDB_STORE);
-          const tab = state.activeTab;
+          const tab = targetTab || state.activeTab;
 
           if (tab === 'docs') {
+            // Prepare lossless blobs ONLY for new pages not yet saved to IndexedDB!
+            const pendingBlobs = [];
+            for (const p of state.pages) {
+              if (!p._blobSaved) {
+                const blob = p.sourceBlob || await canvasToPngBlob(p.sourceCanvas);
+                p.sourceBlob = blob;
+                pendingBlobs.push({ page: p, key: 'blob_' + p.id, blob });
+              }
+            }
+            // Start transaction AFTER async toBlob calls so IndexedDB stays active
+            const tx2 = db.transaction(IDB_STORE, 'readwrite');
+            const store2 = tx2.objectStore(IDB_STORE);
+            for (const item of pendingBlobs) store2.put(item.blob, item.key);
             const serializedPages = state.pages.map((p) => ({
               id: p.id,
-              sourceDataUrl: p.sourceCanvas.toDataURL('image/jpeg', 0.82),
+              blobKey: 'blob_' + p.id,
               corners: p.corners,
               filter: p.filter,
               shadow: p.shadow,
@@ -1591,7 +2016,7 @@
               wb: p.wb !== false,
               uncertainCrop: !!p.uncertainCrop
             }));
-            store.put({
+            store2.put({
               pages: serializedPages,
               fileName: state.tabFileNames.docs,
               globalFilter: state.globalFilter,
@@ -1605,24 +2030,52 @@
               sigPosition: state.sigPosition,
               updatedAt: Date.now()
             }, draftKeyFor('docs'));
+            await new Promise((resolve, reject) => {
+              tx2.oncomplete = () => resolve();
+              tx2.onerror = () => reject(tx2.error || new Error('IDB_TX_ERR'));
+              tx2.onabort = () => reject(tx2.error || new Error('IDB_TX_ABORT'));
+            });
+            pendingBlobs.forEach((item) => { item.page._blobSaved = true; });
+            $('autosaveStatus').textContent = '✓ محفوظ تلقائيًا';
+            return;
           } else if (tab === 'id') {
-            const serCard = (obj) => obj ? {
-              sourceDataUrl: obj.sourceCanvas.toDataURL('image/jpeg', 0.85),
+            const pendingCardBlobs = [];
+            for (const [side, key] of [['idFront', 'id_blob_front'], ['idBack', 'id_blob_back']]) {
+              const obj = state[side];
+              if (obj && !obj._blobSaved) {
+                const blob = obj.sourceBlob || await canvasToPngBlob(obj.sourceCanvas);
+                obj.sourceBlob = blob;
+                pendingCardBlobs.push({ obj, key, blob });
+              }
+            }
+            const tx2 = db.transaction(IDB_STORE, 'readwrite');
+            const store2 = tx2.objectStore(IDB_STORE);
+            for (const item of pendingCardBlobs) store2.put(item.blob, item.key);
+            const serCard = (obj, blobKey) => obj ? {
+              blobKey,
               corners: obj.corners,
               filter: obj.filter,
               shadow: obj.shadow,
               dewarp: obj.dewarp || 0,
               brightness: obj.brightness || 0,
               contrast: obj.contrast || 0,
-              sharpness: obj.sharpness ?? 15,
+              sharpness: obj.sharpness ?? 0,
               wb: !!obj.wb
             } : null;
-            store.put({
-              idFront: serCard(state.idFront),
-              idBack: serCard(state.idBack),
+            store2.put({
+              idFront: serCard(state.idFront, 'id_blob_front'),
+              idBack: serCard(state.idBack, 'id_blob_back'),
               fileName: state.tabFileNames.id,
               updatedAt: Date.now()
             }, draftKeyFor('id'));
+            await new Promise((resolve, reject) => {
+              tx2.oncomplete = () => resolve();
+              tx2.onerror = () => reject(tx2.error || new Error('IDB_TX_ERR'));
+              tx2.onabort = () => reject(tx2.error || new Error('IDB_TX_ABORT'));
+            });
+            pendingCardBlobs.forEach((item) => { item.obj._blobSaved = true; });
+            $('autosaveStatus').textContent = '✓ محفوظ تلقائيًا';
+            return;
           } else if (tab === 'text') {
             store.put({
               fileName: state.tabFileNames.text,
@@ -1635,9 +2088,14 @@
               updatedAt: Date.now()
             }, draftKeyFor('text'));
           }
-          $('autosaveStatus').textContent = '✓ محفوظ تلقائيًا (مسودة مستقلة)';
+          await new Promise((resolve, reject) => {
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error('IDB_TX_ERR'));
+            tx.onabort = () => reject(tx.error || new Error('IDB_TX_ABORT'));
+          });
+          $('autosaveStatus').textContent = '✓ محفوظ تلقائيًا';
         } catch (err) {
-          // ignore storage quota errors gracefully
+          $('autosaveStatus').textContent = '⚠ تعذّر الحفظ التلقائي';
         }
       }
 
@@ -1657,6 +2115,7 @@
       }
 
       async function restoreDraft() {
+        loadGlobalSettings();
         try {
           const db = await openDraftDB();
           const tx = db.transaction(IDB_STORE, 'readonly');
@@ -1720,10 +2179,22 @@
               setLoading(true, 'جارٍ استعادة مسودة المستندات...');
               const restored = [];
               for (const sp of dDocs.pages) {
-                const src = await loadCanvasFromDataUrl(sp.sourceDataUrl);
+                let src = null;
+                let sourceBlob = null;
+                let blobSaved = false;
+                if (sp.blobKey) {
+                  sourceBlob = await getOne(sp.blobKey);
+                  if (sourceBlob) { src = await loadCanvasFromBlob(sourceBlob); blobSaved = true; }
+                }
+                if (!src && sp.sourceDataUrl) {
+                  src = await loadCanvasFromDataUrl(sp.sourceDataUrl);
+                }
+                if (!src) continue;
                 const page = {
                   id: sp.id || uid(),
                   sourceCanvas: src,
+                  sourceBlob,
+                  _blobSaved: blobSaved,
                   corners: sp.corners || fullFrameCorners(src.width, src.height, 0),
                   filter: sp.filter || 'keepColor',
                   shadow: typeof sp.shadow === 'number' ? sp.shadow : 85,
@@ -1736,7 +2207,7 @@
                   processedCanvas: null,
                   thumbUrl: ''
                 };
-                renderPageOutputs(page, 1600);
+                await renderPageOutputsAsync(page, 1600);
                 restored.push(page);
               }
               state.pages = restored;
@@ -1748,22 +2219,32 @@
           if (dId) {
             if (dId.fileName) state.tabFileNames.id = dId.fileName;
             const loadCard = async (sc) => {
-              if (!sc || !sc.sourceDataUrl) return null;
-              const src = await loadCanvasFromDataUrl(sc.sourceDataUrl);
+              if (!sc) return null;
+              let src = null;
+              let sourceBlob = null;
+              let blobSaved = false;
+              if (sc.blobKey) {
+                sourceBlob = await getOne(sc.blobKey);
+                if (sourceBlob) { src = await loadCanvasFromBlob(sourceBlob); blobSaved = true; }
+              }
+              if (!src && sc.sourceDataUrl) src = await loadCanvasFromDataUrl(sc.sourceDataUrl);
+              if (!src) return null;
               const obj = {
                 sourceCanvas: src,
+                sourceBlob,
+                _blobSaved: blobSaved,
                 corners: sc.corners || fullFrameCorners(src.width, src.height, 0),
-                filter: sc.filter || 'keepColor',
-                shadow: typeof sc.shadow === 'number' ? sc.shadow : 20,
+                filter: sc.filter || 'original',
+                shadow: typeof sc.shadow === 'number' ? sc.shadow : 0,
                 dewarp: sc.dewarp || 0,
                 brightness: sc.brightness || 0,
                 contrast: sc.contrast || 0,
-                sharpness: sc.sharpness ?? 15,
+                sharpness: sc.sharpness ?? 0,
                 wb: !!sc.wb,
                 processedCanvas: null,
                 thumbUrl: ''
               };
-              renderPageOutputs(obj, 1200);
+              await renderPageOutputsAsync(obj, 1200);
               return obj;
             };
             state.idFront = await loadCard(dId.idFront);
@@ -1784,7 +2265,9 @@
           $('pdfFileName').value = state.tabFileNames[state.activeTab] || DEFAULT_NAMES[state.activeTab];
           updateExportButtonsForTab();
         } catch (err) {
-          // ignore
+          $('autosaveStatus').textContent = '⚠ تعذّر استعادة المسودة';
+        } finally {
+          setLoading(false);
         }
       }
 
@@ -2107,47 +2590,19 @@
             const quadSmall = orderQuadCCW(simplifyHullTo4Corners(hull));
             const borderHits = quadSmall.filter((p) => p.x <= 3 || p.x >= sw - 4 || p.y <= 3 || p.y >= sh - 4).length;
             if (borderHits < 2 && isQuadConfident(quadSmall, sw, sh, score)) {
+              const padX = w * 0.015, padY = h * 0.015;
+              const rawC = quadSmall.map((p) => ({ x: p.x / scale, y: p.y / scale }));
+              const cx = (rawC[0].x + rawC[1].x + rawC[2].x + rawC[3].x) * 0.25;
+              const cy = (rawC[0].y + rawC[1].y + rawC[2].y + rawC[3].y) * 0.25;
               return {
                 confident: true,
-                corners: quadSmall.map((p) => ({
-                  x: Math.max(0, Math.min(w, p.x / scale)),
-                  y: Math.max(0, Math.min(h, p.y / scale))
+                corners: rawC.map((p) => ({
+                  x: Math.max(0, Math.min(w, p.x + (p.x >= cx ? padX : -padX))),
+                  y: Math.max(0, Math.min(h, p.y + (p.y >= cy ? padY : -padY)))
                 }))
               };
             }
           }
-        }
-
-        // Step 2: Shadow-safe edge-projection fallback (validated strictly!)
-        const hProf = new Float32Array(sh);
-        const vProf = new Float32Array(sw);
-        for (let y = 0; y < sh; y++) {
-          for (let x = 0; x < sw; x++) {
-            const i = y * sw + x;
-            if (x < sw - 1) vProf[x] += Math.abs(gray[i + 1] - gray[i]);
-            if (y < sh - 1) hProf[y] += Math.abs(gray[i + sw] - gray[i]);
-          }
-        }
-        const argMaxRange = (arr, a, b) => {
-          let best = a, bv = -1;
-          for (let i = a; i < b; i++) if (arr[i] > bv) { bv = arr[i]; best = i; }
-          return best;
-        };
-        const top = argMaxRange(hProf, 2, Math.floor(sh * 0.30));
-        const bot = argMaxRange(hProf, Math.floor(sh * 0.70), sh - 2);
-        const left = argMaxRange(vProf, 2, Math.floor(sw * 0.30));
-        const right = argMaxRange(vProf, Math.floor(sw * 0.70), sw - 2);
-        const q2 = [
-          { x: left, y: top },
-          { x: right, y: top },
-          { x: right, y: bot },
-          { x: left, y: bot }
-        ];
-        if (isQuadConfident(q2, sw, sh, score)) {
-          return {
-            confident: true,
-            corners: q2.map((p) => ({ x: p.x / scale, y: p.y / scale }))
-          };
         }
 
         // Not confident? NEVER slice the paper! Return full frame & flag for manual review
@@ -2225,7 +2680,24 @@
           if (hull.length >= 4) {
             const quadSmall = orderQuadCCW(simplifyHullTo4Corners(hull));
             const borderHits = quadSmall.filter((p) => p.x <= 2 || p.x >= sw - 3 || p.y <= 2 || p.y >= sh - 3).length;
-            if (borderHits < 2) {
+            let cardOk = borderHits < 2;
+            if (cardOk) {
+              const qArea = Math.abs(
+                (quadSmall[0].x * quadSmall[1].y - quadSmall[1].x * quadSmall[0].y) +
+                (quadSmall[1].x * quadSmall[2].y - quadSmall[2].x * quadSmall[1].y) +
+                (quadSmall[2].x * quadSmall[3].y - quadSmall[3].x * quadSmall[2].y) +
+                (quadSmall[3].x * quadSmall[0].y - quadSmall[0].x * quadSmall[3].y)
+              ) * 0.5;
+              if (qArea < sw * sh * 0.12 || qArea > sw * sh * 0.96) cardOk = false;
+              for (let k = 0; k < 4 && cardOk; k++) {
+                const pr = quadSmall[(k + 3) % 4], cu = quadSmall[k], nx = quadSmall[(k + 1) % 4];
+                const v1x = pr.x - cu.x, v1y = pr.y - cu.y, v2x = nx.x - cu.x, v2y = nx.y - cu.y;
+                const dn = Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y);
+                const deg = dn > 1 ? Math.acos(Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / dn))) * 180 / Math.PI : 0;
+                if (deg < 50 || deg > 130) cardOk = false;
+              }
+            }
+            if (cardOk) {
               return {
                 confident: true,
                 corners: quadSmall.map((p) => ({
@@ -2432,12 +2904,12 @@
         }
 
         const buildCh = (ch) => {
-          const d1 = dilateSeparable(ch, sw, sh, 5);
-          const e1 = erodeSeparable(d1, sw, sh, 1);
-          const d2 = dilateSeparable(e1, sw, sh, 1);
+          // True symmetric closing removes thin text/lines while stopping right at sharp shadow edges
+          const d1 = dilateSeparable(ch, sw, sh, 4);
+          const e1 = erodeSeparable(d1, sw, sh, 4);
           const b1 = new Float32Array(sw * sh);
           const b2 = new Float32Array(sw * sh);
-          boxBlur1D(d2, b1, sw, sh, 1, true);
+          boxBlur1D(e1, b1, sw, sh, 1, true);
           boxBlur1D(b1, b2, sw, sh, 1, false);
           return b2;
         };
@@ -2562,8 +3034,16 @@
               const cMax = Math.max(r, g, b);
               const cMin = Math.min(r, g, b);
               const sat = (cMax - cMin) / Math.max(cMax, 1);
-              // Neutral paper gets clean shadow lift (+ optional white balance); saturated areas/cards avoid harsh halos!
-              const cw = Math.max(0, Math.min(1, (sat - 0.11) / 0.14));
+              // Background chroma vs relative pixel chroma so cool/bluish shadows on white paper
+              // still get full shadow removal while real colored stamps/banners/cards stay halo-free.
+              const bgMax = Math.max(lr, lg, lb);
+              const bgMin = Math.min(lr, lg, lb);
+              const bgSat = (bgMax - bgMin) / Math.max(bgMax, 1);
+              const nr = r / Math.max(lr, 1), ng = g / Math.max(lg, 1), nb = b / Math.max(lb, 1);
+              const nMax = Math.max(nr, ng, nb), nMin = Math.min(nr, ng, nb);
+              const relSat = (nMax - nMin) / Math.max(nMax, 0.01);
+              const colorScore = Math.max(relSat, bgSat >= 0.36 ? sat : 0);
+              const cw = Math.max(0, Math.min(1, (colorScore - 0.14) / 0.16));
               const effStrength = strength * (1 - cw * 0.72);
               const tR = wbEnabled ? (gR * (1 - cw) + gainScalar * cw) : gainScalar;
               const tG = wbEnabled ? (gG * (1 - cw) + gainScalar * cw) : gainScalar;
@@ -2572,11 +3052,11 @@
               g *= 1 + (tG - 1) * effStrength;
               b *= 1 + (tB - 1) * effStrength;
               // Gently lift residual gray/blue shadow penumbra on neutral white paper background
-              if (filter === 'keepColor' && sat < 0.10 && strength >= 0.5) {
+              if (filter === 'keepColor' && colorScore < 0.14 && strength >= 0.5) {
                 const lumP = 0.299 * r + 0.587 * g + 0.114 * b;
-                if (lumP > 196 && lumP < 252) {
-                  const lift = (lumP - 196) / 56;
-                  const target = lumP + (252 - lumP) * lift * 0.55 * strength;
+                if (lumP > 192 && lumP < 252) {
+                  const lift = (lumP - 192) / 60;
+                  const target = lumP + (252 - lumP) * lift * 0.60 * strength;
                   const f = target / Math.max(lumP, 1);
                   r *= f; g *= f; b *= f;
                 }
@@ -2637,41 +3117,55 @@
         if (!files.length) return;
         setLoading(true, `جارٍ معالجة ${files.length} صورة على جهازك...`);
         await nextFrame();
+        const addedPages = [];
+        let failedCount = 0;
         try {
           for (let i = 0; i < files.length; i++) {
-            const src = await loadImageFromFile(files[i], 1900);
-            const meta = detectDocumentCornersMeta(src);
-            const page = {
-              id: uid(),
-              sourceCanvas: src,
-              corners: meta.corners,
-              uncertainCrop: !meta.confident,
-              filter: state.globalFilter,
-              shadow: 85,
-              dewarp: 0,
-              brightness: 0,
-              contrast: 0,
-              sharpness: 25,
-              wb: true,
-              processedCanvas: null,
-              thumbUrl: ''
-            };
-            renderPageOutputs(page, 1600);
-            state.pages.push(page);
+            setLoading(true, `جارٍ معالجة ${i + 1} من ${files.length}...`);
+            try {
+              const src = await loadImageFromFile(files[i], 1900);
+              const meta = detectDocumentCornersMeta(src);
+              const page = {
+                id: uid(),
+                sourceCanvas: src,
+                sourceBlob: null,
+                _blobSaved: false,
+                corners: meta.corners,
+                uncertainCrop: !meta.confident,
+                filter: state.globalFilter,
+                shadow: 85,
+                dewarp: 0,
+                brightness: 0,
+                contrast: 0,
+                sharpness: 25,
+                wb: true,
+                processedCanvas: null,
+                thumbUrl: ''
+              };
+              await renderPageOutputsAsync(page, 1600);
+              state.pages.push(page);
+              addedPages.push(page);
+            } catch (fileErr) {
+              failedCount++;
+            }
           }
-          renderPagesList();
-          scheduleDraftSave();
-          const uncertainCount = state.pages.slice(-files.length).filter((p) => p.uncertainCrop).length;
-          if (files.length === 1 && uncertainCount === 1) {
+          if (addedPages.length) {
+            renderPagesList();
+            scheduleDraftSave('docs');
+          }
+          const uncertainCount = addedPages.filter((p) => p.uncertainCrop).length;
+          if (!addedPages.length) {
+            showToast('تعذّر فتح الصور المختارة', 'error');
+          } else if (addedPages.length === 1 && uncertainCount === 1 && failedCount === 0) {
             showToast('اضبط الأركان بإيدك الأول قبل الحفظ');
-            openEditorForPage(state.pages[state.pages.length - 1].id);
+            openEditorForPage(addedPages[0].id);
+          } else if (failedCount > 0) {
+            showToast(`تمت إضافة ${addedPages.length} صفحة (تعذّر فتح ${failedCount} صورة تالفة)`, 'success');
           } else if (uncertainCount > 0) {
-            showToast(`تمت إضافة ${files.length} صفحة — راجع ${uncertainCount} صفحة عليها علامة «راجع القص»`, 'success');
+            showToast(`تمت إضافة ${addedPages.length} صفحة — راجع ${uncertainCount} صفحة عليها علامة «راجع القص»`, 'success');
           } else {
-            showToast(`تمت إضافة ${files.length} صفحة بنجاح`, 'success');
+            showToast(`تمت إضافة ${addedPages.length} صفحة بنجاح`, 'success');
           }
-        } catch (err) {
-          showToast('حدث خطأ أثناء فتح الصورة', 'error');
         } finally {
           setLoading(false);
         }
@@ -2779,8 +3273,12 @@
 
       function deletePage(id) {
         state.pages = state.pages.filter((p) => p.id !== id);
+        openDraftDB().then((db) => {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          tx.objectStore(IDB_STORE).delete('blob_' + id);
+        }).catch(() => {});
         renderPagesList();
-        scheduleDraftSave();
+        scheduleDraftSave('docs');
         showToast('تم مسح الصفحة');
       }
 
@@ -3090,8 +3588,8 @@
             sourceCanvas: src,
             corners: meta.corners,
             uncertainCrop: !meta.confident,
-            filter: 'keepColor',
-            shadow: 20, dewarp: 0, brightness: 0, contrast: 0, sharpness: 15, wb: false,
+            filter: 'original',
+            shadow: 0, dewarp: 0, brightness: 0, contrast: 0, sharpness: 0, wb: false,
             processedCanvas: null, thumbUrl: ''
           };
           renderPageOutputs(obj, 1400);
@@ -3158,49 +3656,24 @@
         setLoading(true, 'جارٍ دمج الوش والضهر في ورقة A4...');
         await nextFrame();
         try {
-          const cw = 1240, ch = 1754;
-          const a4 = document.createElement('canvas');
-          a4.width = cw; a4.height = ch;
-          const ctx = a4.getContext('2d');
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, cw, ch);
-
-          const cardMaxW = Math.round(cw * 0.68);
-          const cardMaxH = Math.round(ch * 0.34);
-          function drawCard(imgCanvas, cy, label) {
-            const scale = Math.min(cardMaxW / imgCanvas.width, cardMaxH / imgCanvas.height);
-            const dw = Math.round(imgCanvas.width * scale);
-            const dh = Math.round(imgCanvas.height * scale);
-            const dx = Math.round((cw - dw) / 2);
-            const dy = Math.round(cy - dh / 2);
-            ctx.fillStyle = '#f8f9f8';
-            ctx.fillRect(dx - 3, dy - 3, dw + 6, dh + 6);
-            ctx.drawImage(imgCanvas, dx, dy, dw, dh);
-            ctx.strokeStyle = '#c5d0ca';
-            ctx.lineWidth = 2;
-            ctx.strokeRect(dx, dy, dw, dh);
-            ctx.fillStyle = '#5f7068';
-            ctx.font = 'bold 24px Tahoma, Arial, sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText(label, cw / 2, dy - 18);
-          }
-
-          drawCard(state.idFront.processedCanvas, Math.round(ch * 0.31), 'الوجه الأمامي');
-          drawCard(state.idBack.processedCanvas, Math.round(ch * 0.69), 'الوجه الخلفي');
-
+          const a4 = buildIdCardCanvas();
           state.pages.push({
             id: uid(),
             sourceCanvas: a4,
-            corners: fullFrameCorners(cw, ch, 0),
+            corners: fullFrameCorners(a4.width, a4.height, 0),
             filter: 'original',
             shadow: 0, dewarp: 0, brightness: 0, contrast: 0, sharpness: 0,
+            wb: false,
             processedCanvas: a4,
             thumbUrl: a4.toDataURL('image/jpeg', 0.72)
           });
           renderPagesList();
-          scheduleDraftSave();
+          clearPreparedPdf();
           switchMainTab('docs');
+          scheduleDraftSave('docs');
           showToast('تمت إضافة صفحة البطاقة (وش وضهر) بنجاح', 'success');
+        } catch (err) {
+          showToast('تعذر دمج البطاقة', 'error');
         } finally {
           setLoading(false);
         }
@@ -3450,7 +3923,7 @@
           doc.save(finalFileName);
           showToast(`تم تنزيل «${finalFileName}» بنجاح`, 'success');
         } catch (err) {
-          showToast(err.message === 'NO_JSPDF' ? 'مكتبة PDF لم تُحمّل بعد، تأكد من النت أول مرة' : 'تعذر إنشاء ملف PDF', 'error');
+          showToast(err.message === 'NO_JSPDF' ? 'مكتبة PDF لم تُحمّل بعد، تأكد من النت أول مرة' : (err.message === 'EMPTY_TAB' ? 'مفيش محتوى جاهز في القسم الحالي' : 'تعذر إنشاء ملف PDF'), 'error');
         } finally {
           setLoading(false);
         }
@@ -3473,7 +3946,7 @@
           }
         } catch (err) {
           if (err && err.name !== 'AbortError') {
-            showToast('تعذر مشاركة الملف، جرّب زر تنزيل PDF', 'error');
+            showToast(err.message === 'NO_JSPDF' ? 'مكتبة PDF لم تُحمّل بعد، تأكد من النت أول مرة' : (err.message === 'EMPTY_TAB' ? 'مفيش محتوى جاهز في القسم الحالي' : 'تعذر مشاركة الملف، جرّب زر تنزيل PDF'), 'error');
           }
         } finally {
           setLoading(false);
@@ -3728,8 +4201,14 @@
       }
 
       function switchMainTab(tab) {
-        // Save filename belonging to outgoing tab & clear any previously prepared PDF buffer
-        state.tabFileNames[state.activeTab] = ($('pdfFileName').value || DEFAULT_NAMES[state.activeTab]).trim();
+        // Flush any pending debounced save for outgoing tab immediately before switching
+        const prevTab = state.activeTab;
+        state.tabFileNames[prevTab] = ($('pdfFileName').value || DEFAULT_NAMES[prevTab]).trim();
+        if (saveDraftTimers[prevTab]) {
+          clearTimeout(saveDraftTimers[prevTab]);
+          saveDraftTimers[prevTab] = null;
+          saveDraftNow(prevTab);
+        }
         clearPreparedPdf();
 
         state.activeTab = tab;
@@ -3956,17 +4435,11 @@
         }
       });
 
-
-      // Register Service Worker for full offline PWA mode
-      if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-        window.addEventListener('load', () => {
-          navigator.serviceWorker.register('./sw.js').catch(() => {});
-        });
-      }
-
       // Init
       loadSavedSignature();
       renderPagesList();
+      window.addEventListener('pagehide', flushPendingDrafts);
+      document.addEventListener('visibilitychange', () => { if (document.hidden) flushPendingDrafts(); });
       restoreDraft();
     })();
   </script>
