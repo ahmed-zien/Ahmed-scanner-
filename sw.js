@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ahmed-scanner-v14';
+const CACHE_NAME = 'ahmed-scanner-v15';
 const ASSETS = [
   './',
   './index.html',
